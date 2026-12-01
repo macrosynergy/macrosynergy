@@ -528,6 +528,9 @@ class BasePanelLearner(ABC):
                 normalize_fold_results=normalize_fold_results,
                 n_iter=n_iter,
                 cv_summary=cv_summary,
+                model_combination=model_combination,
+                averaging_temperature=averaging_temperature,
+                averaging_min_weight=averaging_min_weight,
                 include_train_folds=include_train_folds,
                 n_jobs_inner=n_jobs_inner,
             )
@@ -576,6 +579,9 @@ class BasePanelLearner(ABC):
         normalize_fold_results,
         n_iter,
         cv_summary,
+        model_combination,
+        averaging_temperature,
+        averaging_min_weight,
         include_train_folds,
         n_jobs_inner,
     ):
@@ -608,6 +614,12 @@ class BasePanelLearner(ABC):
         cv_summary : str or callable
             Summary function to condense cross-validation scores in each fold to a single
             value, against which different hyperparameter choices can be compared.
+        model_combination : str
+            Method to combine individual model predictions. Options could include "average", "weighted", etc.
+        averaging_temperature : float
+            Temperature parameter for softmax-based averaging of model predictions.
+        averaging_min_weight : float
+            Minimum weight threshold for including a model in the averaging process.
         include_train_folds : bool, optional
             Whether to calculate cross-validation statistics on the training folds in 
             the cross-validation process.
@@ -630,9 +642,8 @@ class BasePanelLearner(ABC):
 
         for splitter in inner_splitters.values():
             cv_splits.extend(list(splitter.split(X=X_train, y=y_train)))
-        # TODO: instead of picking one model, the best hyperparameters could be selected
-        # for each model and then "final" prediction would be the average of the individual
-        # predictions. This would be a simple ensemble method.
+
+        ensemble_members = {}
         for model_name, model in models.items():
             # For each model, find the optimal hyperparameters
             if search_type == "grid":
@@ -666,6 +677,7 @@ class BasePanelLearner(ABC):
                     cv=cv_splits,
                     return_train_score = include_train_folds,
                 )
+            # TODO: bayesian search
 
             try:
                 search_object.fit(X_train, y_train)
@@ -683,17 +695,33 @@ class BasePanelLearner(ABC):
                 normalize_fold_results,
                 return_index=False,
             )
-            if score > optim_score:
-                optim_name = model_name
-                optim_model = search_object.best_estimator_
-                optim_score = score
-                optim_params = search_object.best_params_
-                if store_additional_data is not None:
-                    for attr in store_additional_data:
-                        optim_additional_data[attr] = getattr(
-                            optim_model, attr, None
-                        )
 
+            if model_combination == "averaging":
+                if np.isfinite(score):
+                    ensemble_members[model_name] = {
+                        "estimator": search_object.best_estimator_,
+                        "params": search_object.best_params_,
+                        "score": score,
+                    }
+            else:
+                if score > optim_score:
+                    optim_name = model_name
+                    optim_model = search_object.best_estimator_
+                    optim_score = score
+                    optim_params = search_object.best_params_
+                    if store_additional_data is not None:
+                        for attr in store_additional_data:
+                            optim_additional_data[attr] = getattr(
+                                optim_model, attr, None
+                            )
+
+        if model_combination == "averaging":
+            model_weights = self._learn_model_weights(
+                ensemble_members,
+                cv_splits,
+                scorers,
+                
+            )
         return optim_name, optim_model, optim_score, optim_params, optim_additional_data
 
     def _model_selection(
