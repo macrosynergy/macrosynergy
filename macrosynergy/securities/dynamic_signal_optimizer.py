@@ -4,14 +4,13 @@ from __future__ import annotations
 
 from copy import deepcopy
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, timedelta
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple, Union
 
 import pandas as pd
 from joblib import Parallel, cpu_count, delayed, parallel_config
 from pydantic import (
     BaseModel,
-    ConfigDict,
     Field,
     StrictBool,
     StrictInt,
@@ -28,6 +27,7 @@ from macrosynergy.management.utils import concat_categorical, reduce_df
 
 _RegimeId = Union[str, int]
 _RegimeInput = Dict[_RegimeId, Dict[str, Any]]
+_OPEN_ENDED_REGIME_END = date(2099, 12, 31)
 
 
 class DynamicSignalOptimizer:
@@ -49,16 +49,21 @@ class DynamicSignalOptimizer:
         one category, with no duplicates or overlap with any target category.
     regimes : dict
         Mapping from string or integer regime IDs to
-        dictionaries with `start`, `end`, `end_return` and `targets`. Dates
-        are ISO date strings or dates; `targets` is an ordered list of target
-        category names in `df`.
+        dictionaries with `start`, `end` and `targets`. Dates are ISO date
+        strings or dates. Pass `end=None` if the final regime has no known end.
+        `targets` is an ordered list of target categories in `df`.
         IDs are retained and regimes are processed by start date.
         Output intervals must not overlap. An empty target list skips a regime.
 
-        `start` and `end` define the output interval, inclusive and exclusive
-        respectively, after rolling weekends back to the previous business day.
-        `end_return` caps input observations inclusively. The history check uses
-        target records through `end`, before this second cutoff.
+        Target selection, history counts and fitting all use the same input
+        rows. A closed regime uses dates strictly before its calendar `end`
+        (`real_date < end`). Inputs can precede the regime's `start`.
+
+        For output signals and diagnostics, `start` is inclusive and `end`
+        is exclusive. A Saturday or Sunday boundary rolls back to Friday.
+        Weekday boundaries use the supplied date, including weekday holidays.
+        For example, at a shared Sunday boundary, Friday's observations can
+        enter the outgoing model and Friday's signals belong to the incoming regime.
     cids : list of str, optional
         Cross-sections considered in every vintage. Default is None, which
         considers all cross-sections in `df`.
@@ -66,7 +71,8 @@ class DynamicSignalOptimizer:
         Start date for considered data in ISO 8601 format. Default is None,
         which uses the earliest available date.
     end : str, optional
-        End date for considered data in ISO 8601 format. Default is None,
+        Inclusive last date for input data across all regimes, in ISO 8601
+        format. The regime-specific rules above also apply. Default is None,
         which uses the latest available date.
     blacklist : dict, optional
         Cross-sections mapped to tuples of start and end dates to exclude,
@@ -92,8 +98,8 @@ class DynamicSignalOptimizer:
     Notes
     -----
     Each regime uses its constituents' available history, including observations
-    before their admission. Targets with no rows through the regime's `end` are
-    excluded. Following the notebook, the initial history check counts distinct
+    before their admission. Targets with no rows in the input data are
+    excluded. The history check counts distinct
     calendar months across the selected target records, including rows with NaN
     values. It does not require that history length for each target separately.
     The threshold is `min_periods` from `calculate_predictions`, even when the
@@ -103,8 +109,7 @@ class DynamicSignalOptimizer:
     `n_targets=len(available_targets)`. The target count can change between regimes;
     callers do not supply a separate candidate list or target count.
 
-    Both features and returns are then capped at the earlier of `end` and
-    `end_return`. The child derives its learning dates after aggregation,
+    The child derives its learning dates after aggregation,
     lagging and missing-data handling. The latest learning date on or before
     the supplied regime start becomes its calculation `start_date`. Regimes
     with insufficient history or no subsequent prediction period are skipped.
@@ -126,10 +131,8 @@ class DynamicSignalOptimizer:
     >>> optimizer = DynamicSignalOptimizer(
     ...     df, features=["F1", "F2"],
     ...     regimes={
-    ...         "Q1": {"start": "2018-12-31", "end": "2019-03-31",
-    ...                "end_return": "2019-03-29", "targets": ["Y"]},
-    ...         "Q2": {"start": "2019-03-31", "end": "2019-06-30",
-    ...                "end_return": "2019-06-28", "targets": ["Y", "Z"]},
+    ...         "Q1": {"start": "2018-12-31", "end": "2019-03-31", "targets": ["Y"]},
+    ...         "Q2": {"start": "2019-03-31", "end": "2019-06-30", "targets": ["Y", "Z"]},
     ...     },
     ... )
     >>> optimizer.calculate_predictions(
@@ -250,7 +253,7 @@ class DynamicSignalOptimizer:
             `start_date` is derived by the wrapper and must be omitted.
             `min_periods` defaults to 36 and must be a positive integer. It is
             also the minimum number of distinct calendar months of target data
-            required before applying `end_return`.
+            required in the input rows eligible for that regime's fit.
 
         Returns
         -------
@@ -318,10 +321,11 @@ class DynamicSignalOptimizer:
         -------
         pd.DataFrame
             Regimes indexed by their original IDs, sorted by start date. Plan
-            columns are `start`, `end`, `end_return` and `targets`. A completed
+            columns are `start`, `end` and `targets`. A completed
             process also includes `available_targets`, `missing_targets`,
             `history_months`, `first_prediction`, `status` and `skip_reason`.
             Dates in the plan are the supplied dates, before business-day rollback.
+            An end supplied as `None` appears as `NaT`.
 
         Raises
         ------
@@ -337,7 +341,6 @@ class DynamicSignalOptimizer:
                 regime_id=key,
                 start=pd.Timestamp(regime.start),
                 end=pd.Timestamp(regime.end),
-                end_return=pd.Timestamp(regime.end_return),
                 targets=tuple(regime.targets),
             )
             for key, regime in self.config.regimes.items()
@@ -562,18 +565,13 @@ class DynamicSignalOptimizer:
     ) -> Dict[str, pd.DataFrame]:
         """Retain each regime's outputs without changing its child diagnostics."""
         pieces = {table: [] for table in self._RESULT_TABLES}
-        bday = pd.offsets.BDay()
         for key, result in results.items():
             if result.optimizer is None:
                 continue
             regime = self.config.regimes[key]
             for table in self._RESULT_TABLES:
                 frame = getattr(result.optimizer, table)
-                within = frame["real_date"].ge(
-                    bday.rollback(pd.Timestamp(regime.start))
-                )
-                within &= frame["real_date"].lt(bday.rollback(pd.Timestamp(regime.end)))
-                frame = frame.loc[within].copy()
+                frame = frame.loc[regime.output_mask(frame["real_date"])].copy()
                 if (
                     table == "preds"
                     and len(self.targets) > 1
@@ -685,29 +683,46 @@ class DynamicSignalOptimizer:
         return frame.loc[frame[column].isin(names)].copy()
 
 
-class _RegimeConfig(BaseModel):
-    """Validate one explicit output interval and its input cutoff."""
-
-    model_config = ConfigDict(extra="forbid")
+class _RegimeConfig(BaseModel, extra="forbid"):
+    """Define the input and output date rules for one constituent regime."""
 
     start: date
-    end: date
-    end_return: date
+    end: Optional[date]
     targets: List[StrictStr]
+
+    @property
+    def effective_end(self) -> date:
+        """Resolve an unspecified final end to the notebook's open-ended marker."""
+        return _OPEN_ENDED_REGIME_END if self.end is None else self.end
 
     @model_validator(mode="after")
     def check_interval(self) -> _RegimeConfig:
-        if self.start >= self.end:
+        if self.start >= self.effective_end:
             raise ValueError("Regime start must precede end.")
         if len(self.targets) != len(set(self.targets)):
             raise ValueError("Regime targets must not contain duplicates.")
         return self
 
+    def last_input_date(self, global_end: Optional[str]) -> date:
+        """Inclusive last calendar day for target selection, history counts and fitting."""
+        last_day = self.effective_end
+        if last_day != _OPEN_ENDED_REGIME_END:
+            # Both reduce_df and SignalOptimizer take an inclusive end date.
+            last_day -= timedelta(days=1)
+        if global_end is not None:
+            last_day = min(last_day, pd.Timestamp(global_end).date())
+        return last_day
 
-class _InputConfig(BaseModel):
+    def output_mask(self, dates: pd.Series) -> pd.Series:
+        """Select [start, end) for signals and diagnostics, rolling weekends back to Friday."""
+        bday = pd.offsets.BDay()
+        start = bday.rollback(pd.Timestamp(self.start))
+        end = bday.rollback(pd.Timestamp(self.effective_end))
+        return (dates >= start) & (dates < end)
+
+
+class _InputConfig(BaseModel, extra="forbid"):
     """Validate candidates and retain separate, ordered regimes with their IDs."""
-
-    model_config = ConfigDict(extra="forbid")
 
     features: List[StrictStr] = Field(min_length=1)
     cids: Optional[List[StrictStr]] = None
@@ -728,11 +743,12 @@ class _InputConfig(BaseModel):
         self.regimes = dict(
             sorted(self.regimes.items(), key=lambda item: item[1].start)
         )
-        previous_end = None
-        for regime in self.regimes.values():
-            if previous_end is not None and regime.start < previous_end:
+        ordered = list(self.regimes.values())
+        for previous, current in zip(ordered, ordered[1:]):
+            if previous.end is None:
+                raise ValueError("Only the final regime can have end=None.")
+            if current.start < previous.end:
                 raise ValueError("Regime output intervals must not overlap.")
-            previous_end = regime.end
         overlap = set(self.features).intersection(self.candidate_targets)
         if overlap:
             raise ValueError(
@@ -786,20 +802,18 @@ def _fit_vintage(
     models: Dict[str, BaseEstimator],
     run_options: Dict[str, Any],
 ) -> _RegimeResult:
-    """Apply the notebook's preparation, history check and prediction clock."""
+    """Select the regime's inputs, check their history and fit a child optimizer."""
     targets = regime.targets
     result = _RegimeResult(targets=tuple(targets))
     options = init_options.copy()
     run_options = deepcopy(run_options)
-    end = pd.Timestamp(regime.end)
-    if options.get("end") is not None:
-        end = min(end, pd.Timestamp(options["end"]))
+    options["end"] = regime.last_input_date(options.get("end")).isoformat()
     df = reduce_df(
         df,
         xcats=features + targets,
         cids=cids,
         start=options.get("start"),
-        end=end.strftime("%Y-%m-%d"),
+        end=options["end"],
         blacklist=options.get("blacklist"),
     )
     returns = df.loc[df["xcat"].isin(targets)]
@@ -808,7 +822,6 @@ def _fit_vintage(
     result.missing_targets = tuple(
         target for target in targets if target not in available
     )
-    # Match the notebook: count union months before applying end_return.
     result.history_months = returns["real_date"].dt.to_period("M").nunique()
     if not result.targets:
         result.skip_reason = "no_targets"
@@ -816,12 +829,6 @@ def _fit_vintage(
     if result.history_months < run_options["min_periods"]:
         result.skip_reason = "insufficient_history"
         return result
-    cutoff = min(end, pd.Timestamp(regime.end_return))
-    df = df.loc[df["real_date"].le(cutoff)]
-    if df.empty:
-        result.skip_reason = "no_input_data"
-        return result
-    options["end"] = cutoff.strftime("%Y-%m-%d")
 
     optimizer = SignalOptimizer(
         df,
@@ -919,19 +926,16 @@ if __name__ == "__main__":
             "2019-Q1": {
                 "start": "2018-12-31",
                 "end": "2019-03-31",
-                "end_return": "2019-03-29",
                 "targets": ["XR1"],
             },
             "2019-Q2": {
                 "start": "2019-03-31",
                 "end": "2019-06-30",
-                "end_return": "2019-06-28",
                 "targets": ["XR1", "XR2"],
             },
             "2019-Q3": {
                 "start": "2019-06-30",
                 "end": "2019-09-30",
-                "end_return": "2019-09-27",
                 "targets": ["XR2"],
             },
         },

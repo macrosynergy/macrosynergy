@@ -53,7 +53,6 @@ def make_single_regime(targets=("Y",)):
         0: {
             "start": "2018-06-30",
             "end": "2018-09-30",
-            "end_return": "2018-09-28",
             "targets": list(targets),
         }
     }
@@ -156,7 +155,7 @@ def test_min_periods_default_and_override_reach_child(options, expected):
     earlier = df.assign(real_date=df.real_date - pd.DateOffset(years=2))
     df = pd.concat([earlier, df], ignore_index=True)
     regimes = make_single_regime()
-    regimes[0].update(start="2019-06-30", end="2019-12-31", end_return="2019-12-30")
+    regimes[0].update(start="2019-06-30", end="2019-12-31")
     optimizer = DynamicSignalOptimizer(df, features=["F1"], regimes=regimes)
     with patch.object(SignalOptimizer, "calculate_predictions") as predict:
         optimizer.calculate_predictions(
@@ -391,13 +390,11 @@ def make_regimes():
         "summer": {
             "start": "2018-06-30",
             "end": "2018-09-30",
-            "end_return": "2018-09-28",
             "targets": ["Y", "Z", "MISSING"],
         },
         17: {
             "start": "2018-09-30",
             "end": "2018-12-31",
-            "end_return": "2018-12-28",
             "targets": ["Z"],
         },
     }
@@ -474,7 +471,7 @@ def test_standalone_targets_are_not_accepted():
 
 
 def manual_notebook_run(df, details, *, freq="M", lag=1, test_size=3, **kwargs):
-    """Reproduce the notebook's preparation and fitting independently of the wrapper."""
+    """Reproduce the original notebook's two-pass preparation for a closed regime."""
     regime_data = df.loc[(df.cid == "A") & (df.real_date <= details["end"])]
     returns = regime_data.loc[regime_data.xcat.isin(details["targets"])]
     if returns.real_date.dt.to_period("M").nunique() < 5:
@@ -482,7 +479,8 @@ def manual_notebook_run(df, details, *, freq="M", lag=1, test_size=3, **kwargs):
     targets = [target for target in details["targets"] if target in set(returns.xcat)]
     features = regime_data.loc[regime_data.xcat.isin(["F1", "F2"])]
     inputs = pd.concat([features, returns], ignore_index=True)
-    inputs = inputs.loc[inputs.real_date <= details["end_return"]]
+    last_input_day = pd.Timestamp(details["end"]) - pd.Timedelta(days=1)
+    inputs = inputs.loc[inputs.real_date <= last_input_day]
     child = SignalOptimizer(
         inputs,
         ["F1", "F2"] + targets,
@@ -523,7 +521,7 @@ def test_explicit_regimes_match_notebook(lag, test_size):
             pd.testing.assert_series_equal(child.y, ordinary.y)
         else:
             pd.testing.assert_frame_equal(child.y, ordinary.y)
-        assert child.df.real_date.max() <= pd.Timestamp(details["end_return"])
+        assert child.df.real_date.max() < pd.Timestamp(details["end"])
         assert child.df.real_date.min() < pd.Timestamp(details["start"])
         for table in dynamic._RESULT_TABLES:
             pd.testing.assert_frame_equal(
@@ -572,6 +570,7 @@ def test_plan_preserves_ids_target_order_and_separate_identical_regimes():
     ):
         optimizer = make_dynamic(df, regimes)
         plan = optimizer.get_regimes()
+    assert list(plan.columns) == ["start", "end", "targets"]
     assert list(plan.index) == ["summer", 17]
     assert list(plan.targets) == [("Z", "Y"), ("Z", "Y")]
     assert plan.loc["summer", "start"] == pd.Timestamp("2018-06-30")
@@ -591,12 +590,11 @@ def test_plan_preserves_ids_target_order_and_separate_identical_regimes():
     [
         None,
         {},
-        {"a": {"start": "2018-06-30", "end": "2018-09-30", "targets": ["Y"]}},
+        {"a": {"start": "2018-06-30", "targets": ["Y"]}},
         {
             "a": {
                 "start": "bad",
                 "end": "2018-09-30",
-                "end_return": "2018-09-28",
                 "targets": ["Y"],
             }
         },
@@ -604,7 +602,6 @@ def test_plan_preserves_ids_target_order_and_separate_identical_regimes():
             "a": {
                 "start": "2018-09-30",
                 "end": "2018-06-30",
-                "end_return": "2018-09-28",
                 "targets": ["Y"],
             }
         },
@@ -612,7 +609,6 @@ def test_plan_preserves_ids_target_order_and_separate_identical_regimes():
             "a": {
                 "start": "2018-06-30",
                 "end": "2018-09-30",
-                "end_return": "2018-09-28",
                 "targets": ["F1"],
             }
         },
@@ -620,7 +616,6 @@ def test_plan_preserves_ids_target_order_and_separate_identical_regimes():
             "a": {
                 "start": "2018-06-30",
                 "end": "2018-09-30",
-                "end_return": "2018-09-28",
                 "targets": ["Y", "Y"],
             }
         },
@@ -628,7 +623,6 @@ def test_plan_preserves_ids_target_order_and_separate_identical_regimes():
             "a": {
                 "start": "2018-06-30",
                 "end": "2018-09-30",
-                "end_return": "2018-09-28",
                 "targets": "Y",
             }
         },
@@ -636,9 +630,8 @@ def test_plan_preserves_ids_target_order_and_separate_identical_regimes():
             "a": {
                 "start": "2018-06-30",
                 "end": "2018-09-30",
-                "end_return": "2018-09-28",
                 "targets": ["Y"],
-                "extra": 1,
+                "end_return": "2018-09-29",
             }
         },
     ],
@@ -693,20 +686,13 @@ def test_skipped_regimes_produce_empty_results_and_a_report(targets, minimum, re
     assert all(getattr(optimizer, table).empty for table in optimizer._RESULT_TABLES)
 
 
-@pytest.mark.parametrize(
-    "start,end_return",
-    [
-        ("2017-12-31", "2018-06-29"),
-        ("2018-12-31", "2018-06-29"),
-    ],
-)
-def test_regimes_without_a_prediction_period_are_skipped(start, end_return):
+@pytest.mark.parametrize("start", ["2017-12-31", "2018-12-31"])
+def test_regimes_without_a_prediction_period_are_skipped(start):
     df, _ = make_panel("M")
     regimes = {
         "skip": {
             "start": start,
             "end": "2019-03-31",
-            "end_return": end_return,
             "targets": ["Y"],
         }
     }
@@ -715,29 +701,35 @@ def test_regimes_without_a_prediction_period_are_skipped(start, end_return):
         "calculate_predictions",
         side_effect=AssertionError("Unexpected fit"),
     ):
-        optimizer = calculate(make_dynamic(df, regimes))
+        optimizer = calculate(make_dynamic(df, regimes, end="2018-06-29"))
     assert (
         optimizer.get_regimes("signal").loc["skip", "skip_reason"]
         == "no_prediction_periods"
     )
 
 
-def test_history_check_precedes_end_return_cutoff():
+def test_history_check_and_fit_use_the_same_months():
     df, _ = make_panel("M")
     regimes = {
-        "early_cutoff": {
+        "spring": {
             "start": "2018-04-30",
-            "end": "2018-06-30",
-            "end_return": "2018-05-31",
+            "end": "2018-06-01",
             "targets": ["Y"],
         }
     }
     optimizer = calculate(make_dynamic(df, regimes), min_periods=6)
     report = optimizer.get_regimes("signal")
-    assert report.loc["early_cutoff", "history_months"] == 6
-    assert report.loc["early_cutoff", "status"] == "fitted"
-    child = optimizer.optimizers["signal"]["early_cutoff"]
-    assert child.df.real_date.dt.to_period("M").nunique() == 5
+    assert report.loc["spring", "history_months"] == 5
+    assert report.loc["spring", "skip_reason"] == "insufficient_history"
+    assert not optimizer.optimizers["signal"]
+
+    calculate(optimizer, min_periods=5)
+    child = optimizer.optimizers["signal"]["spring"]
+    report = optimizer.get_regimes("signal")
+    assert (
+        child.df.real_date.dt.to_period("M").nunique()
+        == report.at["spring", "history_months"]
+    )
     assert child.df.real_date.max() == pd.Timestamp("2018-05-31")
 
 
@@ -752,7 +744,6 @@ def test_history_counts_union_months_including_nan_records():
         "split_history": {
             "start": "2018-04-30",
             "end": "2018-06-30",
-            "end_return": "2018-06-29",
             "targets": ["Y", "Z"],
         }
     }
@@ -764,22 +755,27 @@ def test_history_counts_union_months_including_nan_records():
     assert report.loc["split_history", "available_targets"] == ("Y", "Z")
 
 
-def test_future_target_records_do_not_make_it_available_early():
+def test_target_first_seen_on_the_shared_boundary_is_only_available_to_the_next_regime():
     df, _ = make_panel("M")
-    df = df.loc[~((df.xcat == "Z") & (df.real_date <= "2018-09-30"))]
-    optimizer = calculate(make_dynamic(df))
+    boundary = "2018-09-28"
+    regimes = make_regimes()
+    regimes["summer"]["end"] = regimes[17]["start"] = boundary
+    df = df.loc[~((df.xcat == "Z") & (df.real_date < boundary))]
+    optimizer = calculate(make_dynamic(df, regimes))
     report = optimizer.get_regimes("signal")
     assert report.loc["summer", "available_targets"] == ("Y",)
     assert report.loc["summer", "missing_targets"] == ("Z", "MISSING")
     assert report.loc[17, "available_targets"] == ("Z",)
 
 
-def test_data_after_end_return_does_not_change_that_regime():
+def test_data_on_or_after_the_regime_end_does_not_change_its_predictions():
     df, _ = make_panel("M")
-    original = calculate(make_dynamic(df), test_size=3)
+    regimes = make_regimes()
+    regimes["summer"]["end"] = regimes[17]["start"] = "2018-09-28"
+    original = calculate(make_dynamic(df, regimes), test_size=3)
     changed = df.copy()
-    changed.loc[changed.real_date > "2018-09-28", "value"] *= 100
-    future = calculate(make_dynamic(changed), test_size=3)
+    changed.loc[changed.real_date >= "2018-09-28", "value"] *= 100
+    future = calculate(make_dynamic(changed, regimes), test_size=3)
     assert_signals(
         original.optimizers["signal"]["summer"].preds,
         future.optimizers["signal"]["summer"].preds,
@@ -798,7 +794,9 @@ def test_global_input_bounds_apply_without_truncating_training_at_regime_start()
     assert report.loc[17, "history_months"] == 9
     for child in optimizer.optimizers["signal"].values():
         assert child.df.real_date.min() == pd.Timestamp("2018-02-01")
-        assert child.df.real_date.max() <= pd.Timestamp("2018-10-31")
+    assert optimizer.optimizers["signal"][17].df.real_date.max() == pd.Timestamp(
+        "2018-10-31"
+    )
 
 
 def test_all_skipped_rerun_replaces_old_results_but_preserves_other_processes():
@@ -820,7 +818,6 @@ def test_one_progress_bar_covers_fitted_and_skipped_regimes(show):
     regimes["skip"] = {
         "start": "2018-12-31",
         "end": "2019-03-31",
-        "end_return": "2019-03-29",
         "targets": [],
     }
     with patch(f"{MODULE}.tqdm") as progress, patch(
@@ -988,14 +985,67 @@ def test_gaps_between_regimes_have_no_signals():
     assert not optimizer.preds.loc[optimizer.preds.real_date >= "2018-10-31"].empty
 
 
-def test_end_return_later_than_end_does_not_extend_input_history():
+@pytest.mark.parametrize(
+    "boundary,last_input",
+    [
+        ("2018-09-28", "2018-09-27"),  # Friday
+        ("2018-09-29", "2018-09-28"),  # Saturday
+        ("2018-09-30", "2018-09-29"),  # Sunday
+    ],
+)
+def test_weekend_rollback_applies_only_to_output_dates(boundary, last_input):
     df, _ = make_panel("M")
+    friday = df.loc[df.real_date == "2018-09-28"]
+    weekend = pd.date_range("2018-09-29", periods=2)
+    weekend_rows = [friday.assign(real_date=day) for day in weekend]
+    df = pd.concat([df, *weekend_rows], ignore_index=True)
     regimes = make_regimes()
-    regimes["summer"]["end_return"] = "2019-12-31"
+    regimes["summer"].update(end=boundary, targets=["Y"])
+    regimes[17]["start"] = boundary
     optimizer = calculate(make_dynamic(df, regimes))
     child = optimizer.optimizers["signal"]["summer"]
-    assert child.df.real_date.max() == pd.Timestamp("2018-09-28")
-    assert optimizer.get_regimes("signal").loc["summer", "history_months"] == 9
+    assert child.end == last_input
+    assert child.df.real_date.max() == pd.Timestamp(last_input)
+    friday_signals = optimizer.preds.loc[optimizer.preds.real_date == "2018-09-28"]
+    assert friday_signals.xcat.tolist() == ["Z_signal"]
+
+
+@pytest.mark.parametrize("end", [None, "2099-12-31"])
+def test_open_ended_regime_includes_the_marker_in_inputs_only(end):
+    df, dates = make_panel("M")
+    future_dates = pd.bdate_range(end="2100-01-04", periods=len(dates))
+    df["real_date"] = df.real_date.map(dict(zip(dates, future_dates)))
+    regimes = {0: {"start": "2099-08-31", "end": end, "targets": ["Y"]}}
+    optimizer = calculate(make_dynamic(df, regimes))
+    marker = pd.Timestamp("2099-12-31")
+    assert optimizer.optimizers["signal"][0].df.real_date.max() == marker
+    assert optimizer.preds.real_date.max() < marker
+    for name in (None, "signal"):
+        reported_end = optimizer.get_regimes(name).loc[0, "end"]
+        if end is None:
+            assert pd.isna(reported_end)
+        else:
+            assert reported_end == marker
+
+
+def test_final_regime_with_no_end_respects_global_input_cutoff():
+    df, _ = make_panel("M")
+    regimes = make_regimes()
+    regimes[17]["end"] = None
+    regimes = dict(reversed(list(regimes.items())))
+    optimizer = calculate(make_dynamic(df, regimes, end="2018-12-14"))
+    assert optimizer.get_regimes().index.tolist() == ["summer", 17]
+    assert optimizer.optimizers["signal"][17].df.real_date.max() == pd.Timestamp(
+        "2018-12-14"
+    )
+
+
+def test_only_final_regime_can_have_no_end():
+    df, _ = make_panel("M")
+    regimes = make_regimes()
+    regimes["summer"]["end"] = None
+    with pytest.raises(ValueError, match="Only the final regime"):
+        make_dynamic(df, regimes)
 
 
 def test_report_is_a_copy_and_unrun_process_is_rejected():

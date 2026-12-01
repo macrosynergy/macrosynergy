@@ -15,8 +15,9 @@ slicing. Pydantic validates the inputs; a dataclass carries each run's outcome.
 
 For the Macro-aware S&P500 notebook, rotate stock returns to target categories once
 outside the class, then combine them with the macro features. Keep all history from
-`_ANALYSIS_START`; do not trim each target's history to its index admission date.
-The notebook's `compressed_index_summary` can be adapted directly:
+`_ANALYSIS_START`. The optimizer regime dictionary has three keys, `start`, `end`
+and `targets`. Remove `end_return` from older optimizer dictionaries. The example
+builds the new dictionary from the notebook's `compressed_index_summary`.
 
 ```python
 from macrosynergy.securities import DynamicSignalOptimizer
@@ -25,7 +26,6 @@ regimes = {
     regime_id: {
         "start": details["start"],
         "end": details["end"],
-        "end_return": details["end_return"],
         "targets": [
             blueprint_stock_relative_return_category.replace("{cid}", stock)
             for stock in sorted(details["constituents"])
@@ -73,26 +73,43 @@ features followed by that regime's available targets, with `n_targets` set to th
 number of available targets. No separate candidate list or target count is needed.
 This `regimes` mapping replaces the earlier date-to-list `target_schedule` interface.
 
-The execution sequence follows the notebook:
+### Regime dates
 
-1. Select the regime's target records through `end`, within any global input date
-   bounds and cross-section restrictions. Record targets with no rows as missing.
-2. Count distinct calendar months across those returns, including rows with missing
-   values. Skip the regime when fewer than `min_periods` months are represented.
-   This check happens **before** `end_return` and does not require that many months
-   for each target separately. It counts months even if `freq` is daily or weekly.
-3. Cap both features and returns at the earlier of `end` and `end_return`, inclusively.
-4. Construct a native `SignalOptimizer`. Find its latest processed learning date on
-   or before the regime's `start`, and pass that date as `start_date`. Skip if no
-   such date or no subsequent learning date exists. Other child errors propagate.
-5. Calculate predictions and retain records from the business-day rollback of
-   `start`, inclusive, to the business-day rollback of `end`, exclusive.
+If the final regime has no known end, supply `"end": None`. The optimizer
+orders regimes by start date, so the final regime can appear anywhere in the
+dictionary. Internally, `None` uses the same boundary as the notebook's explicit
+`2099-12-31`. Both forms admit inputs through that date and retain outputs
+strictly before it. `get_regimes()` reports a supplied `None` as `NaT`.
 
-The regime's `start` controls its prediction clock, not the beginning of training
-history. Global constructor `start` and `end` filter history for every regime.
-`freq` controls analysis frequency; `test_size` controls retraining intervals in
-those periods. Do not pass `start_date`: the wrapper derives
-it separately for each child.
+1. Select features and returns strictly **before** the regime's calendar `end`
+   for a closed regime (`real_date < end`). Inputs can precede the regime's
+   `start`. The constructor's global `start`
+   and `end` impose additional inclusive bounds on every regime's inputs.
+2. Select targets with at least one row in those inputs and count distinct calendar
+   months across their return records, including rows with missing values. Skip the
+   regime if fewer than `min_periods` months are represented. For a June 1 regime
+   end, May 31 is the last eligible date for both the history check and the fit.
+3. Construct a native `SignalOptimizer` from those inputs. Find its latest processed
+   learning date on or before the regime's `start` and pass it as `start_date`.
+   Skip if that date or a subsequent learning date is missing. Other child errors
+   propagate.
+4. Retain signals and diagnostics from the adjusted `start` **inclusive** to the
+   adjusted `end` **exclusive**. For these output dates only, Saturday and Sunday
+   roll back to the preceding Friday. Monday through Friday use the date supplied,
+   including exchange holidays.
+
+For example, suppose one regime ends and the next starts on Sunday, June 30,
+2019. Friday, June 28 is eligible input for the outgoing model. A signal dated
+that Friday belongs to the incoming regime. If the shared boundary falls on a
+weekday, that day's input is excluded from the outgoing model and that day's
+signal belongs to the incoming regime.
+
+The two date rules live together on `_RegimeConfig` in `dynamic_signal_optimizer.py`.
+`last_input_date()` supplies the cutoff to `_fit_vintage()`. `output_mask()` selects
+the rows that `_collect_results()` retains for each regime.
+
+`freq` controls the analysis frequency. `test_size` controls the retraining
+interval in those periods. The wrapper derives `start_date` for each child.
 
 Use `n_jobs_vintages` for parallel regimes: a positive integer up to
 `joblib.cpu_count()`, or `-1` for all available cores. The default is 1. Child
