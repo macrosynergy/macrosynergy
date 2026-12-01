@@ -2013,6 +2013,8 @@ if __name__ == "__main__":
         n_targets=2,
     )
 
+    # Under this option, the best LR or RF should be selected
+    # But the final model is an average of the selected models
     so.calculate_predictions(
         name="LR",
         models={
@@ -2035,6 +2037,9 @@ if __name__ == "__main__":
             "ExpandingKFold": ExpandingKFoldPanelSplit(n_splits=5),
             "SecondSplit": ExpandingKFoldPanelSplit(n_splits=10),
         },
+        model_combination="averaging",
+        averaging_temperature=1.0,
+        averaging_min_weight=0.1,
         #search_type="prior",
         #n_iter=6,
         cv_summary="mean-std-ge",
@@ -2050,7 +2055,8 @@ if __name__ == "__main__":
             "oob_score_",
             "feature_importances_"
         ],
-        start_date="2016-01-29"
+        start_date="2016-01-29",
+        n_jobs_outer = 1
     )
 
     so.models_heatmap("LR")
@@ -2069,31 +2075,31 @@ if __name__ == "__main__":
         blacklist=black,
     )
 
-    so.calculate_predictions(
-        name="RF",
-        models={
-            "RF": RandomForestRegressor(
-                n_estimators=100,
-                min_samples_leaf=5,
-                max_features="sqrt",
-                max_samples=0.1,
-            ),
-        },
-        hyperparameters={
-            "RF": {},
-        },
-        scorers={
-            "r2": make_scorer(r2_score),
-            "mae": make_scorer(mean_absolute_error, greater_is_better=False),
-        },
-        inner_splitters={
-            "ExpandingKFold": ExpandingKFoldPanelSplit(n_splits=2),
-            "SecondSplit": ExpandingKFoldPanelSplit(n_splits=3),
-        },
-        search_type="grid",
-        cv_summary="mean-std",
-        n_jobs_outer=-1,
-        n_jobs_inner=1,
-    )
+    # so.calculate_predictions(
+    #     name="RF",
+    #     models={
+    #         "RF": RandomForestRegressor(
+    #             n_estimators=100,
+    #             min_samples_leaf=5,
+    #             max_features="sqrt",
+    #             max_samples=0.1,
+    #         ),
+    #     },
+    #     hyperparameters={
+    #         "RF": {},
+    #     },
+    #     scorers={
+    #         "r2": make_scorer(r2_score),
+    #         "mae": make_scorer(mean_absolute_error, greater_is_better=False),
+    #     },
+    #     inner_splitters={
+    #         "ExpandingKFold": ExpandingKFoldPanelSplit(n_splits=2),
+    #         "SecondSplit": ExpandingKFoldPanelSplit(n_splits=3),
+    #     },
+    #     search_type="grid",
+    #     cv_summary="mean-std",
+    #     n_jobs_outer=-1,
+    #     n_jobs_inner=1,
+    # )
 
-    so.feature_importance_timeplot("RF")
+    # so.feature_importance_timeplot("RF")

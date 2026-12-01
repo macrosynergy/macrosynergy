@@ -25,6 +25,7 @@ from macrosynergy.learning.splitters import (
 from macrosynergy.management import categories_df
 from macrosynergy.management.types.qdf import QuantamentalDataFrame
 
+from copy import deepcopy
 
 class BasePanelLearner(ABC):
     def __init__(
@@ -702,6 +703,12 @@ class BasePanelLearner(ABC):
                         "estimator": search_object.best_estimator_,
                         "params": search_object.best_params_,
                         "score": score,
+                        "additional_data": {
+                            attr: deepcopy(
+                                getattr(search_object.best_estimator_, attr, None)
+                            )
+                            for attr in (store_additional_data or [])
+                        },
                     }
             else:
                 if score > optim_score:
@@ -718,10 +725,24 @@ class BasePanelLearner(ABC):
         if model_combination == "averaging":
             model_weights = self._learn_model_weights(
                 ensemble_members,
-                cv_splits,
-                scorers,
-                
+                averaging_temperature,
+                averaging_min_weight,
             )
+            optim_model = _PrefittedModelAverage(
+                members=ensemble_members,
+                weights=model_weights
+            )
+            optim_name = "ModelAverage"
+            optim_score = np.nan
+            optim_params = {
+                model_name: member["params"]
+                for model_name, member in ensemble_members.items()
+            }
+            optim_additional_data = {
+                model_name: member["additional_data"]
+                for model_name, member in ensemble_members.items()
+            }
+
         return optim_name, optim_model, optim_score, optim_params, optim_additional_data
 
     def _model_selection(
