@@ -11,13 +11,12 @@ from sklearn.linear_model import LinearRegression, Ridge
 from sklearn.metrics import make_scorer, mean_squared_error
 
 from macrosynergy.learning import (
+    DynamicSignalOptimizer,
     ExpandingKFoldPanelSplit,
     SignalOptimizer,
 )
 
-from macrosynergy.securities import DynamicSignalOptimizer
-
-MODULE = "macrosynergy.securities.dynamic_signal_optimizer"
+MODULE = "macrosynergy.learning.sequential.dynamic_signal_optimizer"
 
 
 def make_panel(freq="D"):
@@ -203,7 +202,7 @@ def test_vintage_workers_cannot_exceed_available_cores():
 
 @pytest.mark.parametrize("jobs", [8, -1])
 def test_core_budget_accepts_equality_and_resolves_all_cores(jobs):
-    from macrosynergy.securities.dynamic_signal_optimizer import (
+    from macrosynergy.learning.sequential.dynamic_signal_optimizer import (
         _ExecutionConfig,
     )
 
@@ -225,7 +224,7 @@ def test_nested_worker_options_are_not_exposed(field):
 
 
 def test_child_parallelism_and_progress_are_hard_coded():
-    from macrosynergy.securities.dynamic_signal_optimizer import (
+    from macrosynergy.learning.sequential.dynamic_signal_optimizer import (
         _fit_vintage,
         _RegimeConfig,
     )
@@ -944,7 +943,7 @@ def test_portfolio_network_with_changing_target_counts(n_jobs_vintages):
 
 
 def test_collection_preserves_categories_and_child_results():
-    from macrosynergy.securities.dynamic_signal_optimizer import _RegimeResult
+    from macrosynergy.learning.sequential.dynamic_signal_optimizer import _RegimeResult
 
     df, _ = make_panel("M")
     optimizer = calculate(make_dynamic(df))
