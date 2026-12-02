@@ -6,7 +6,7 @@ import pytest
 from sklearn.exceptions import NotFittedError
 from sklearn.pipeline import Pipeline
 
-from macrosynergy.learning import GlobalLocalRegression, ReturnClusterer
+from macrosynergy.learning import HierarchicalRegression, ReturnClusterer
 
 CIDS = ["AUD", "CAD", "GBP", "USD"]
 CID_TO_GROUP = {"AUD": 0, "CAD": 0, "GBP": 1, "USD": 1}
@@ -59,13 +59,13 @@ class TestFit:
         assert raw.clusters_ == {0: ["AUD", "CAD"], 1: ["GBP", "USD"]}
         assert relative.clusters_ == {0: ["AUD"], 1: ["CAD", "GBP", "USD"]}
 
-    def test_matches_global_local_regression(self, panel):
+    def test_matches_hierarchical_regression(self, panel):
         X, y = panel
 
         rc = ReturnClusterer(col_name="GROUP", n_clusters=3).fit(X, y)
-        glr = GlobalLocalRegression(groups="cluster", n_clusters=3).fit(X, y)
+        hr = HierarchicalRegression(groups="cluster", n_clusters=3).fit(X, y)
 
-        assert rc.clusters_ == glr.clusters_
+        assert rc.clusters_ == hr.clusters_
 
     def test_too_many_clusters_falls_back_to_one(self, panel):
         X, y = panel
