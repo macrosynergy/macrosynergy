@@ -160,7 +160,8 @@ def test_min_periods_default_and_override_reach_child(options, expected):
         optimizer.calculate_predictions(
             "signal", models={"lr": LinearRegression()}, show_tqdm=False, **options
         )
-    assert predict.call_args.kwargs["min_periods"] == expected
+    _, kwargs = predict.call_args
+    assert kwargs["min_periods"] == expected
 
 
 @pytest.mark.parametrize("value", [None, 0])
@@ -241,7 +242,8 @@ def test_child_parallelism_and_progress_are_hard_coded():
             models={"lr": LinearRegression()},
             run_options={"test_size": 3, "min_periods": 5},
         )
-    assert predict.call_args.kwargs == {
+    _, kwargs = predict.call_args
+    assert kwargs == {
         "n_jobs_outer": 1,
         "n_jobs_inner": 1,
         "show_tqdm": False,
@@ -827,7 +829,7 @@ def test_one_progress_bar_covers_fitted_and_skipped_regimes(show):
     progress.assert_called_once_with(total=3, desc="Vintages", disable=not show)
     assert progress.return_value.__enter__.return_value.update.call_count == 3
     assert child_progress.call_count == 2
-    assert all(call.kwargs["disable"] for call in child_progress.call_args_list)
+    assert all(kwargs["disable"] for _, kwargs in child_progress.call_args_list)
 
 
 def test_parallel_regimes_match_serial_with_cv_and_preserve_ids():
