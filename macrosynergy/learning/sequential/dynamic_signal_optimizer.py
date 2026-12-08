@@ -34,26 +34,39 @@ class DynamicSignalOptimizer:
     """
     Sequential signal optimization over constituent regimes.
 
-    Wraps a separate SignalOptimizer for each supplied regime. Features and
-    cross-sections remain fixed.
+    Wraps a separate SignalOptimizer for each supplied regime. Each regime has its
+    own targets and can have its own features. Cross-sections remain fixed.
 
     Parameters
     ----------
     df : pd.DataFrame
         Daily quantamental dataframe in JPMaQS format, with columns `cid`,
-        `xcat`, `real_date` and `value`. Must contain all features.
+        `xcat`, `real_date` and `value`. Must contain every feature named anywhere,
+        whether as the default or in a regime.
         Candidate targets without records in a regime
         are reported and excluded from that run.
-    features : list of str
-        Ordered feature categories used in every regime. Must contain at least
-        one category, with no duplicates or overlap with any target category.
+    features : list of str, optional
+        Default features, used by every regime that does not name its own. They are
+        ordered, with no duplicates or overlap with any target category. Default
+        is None, in which case every regime must name its own.
     regimes : dict
         Mapping from string or integer regime IDs to
-        dictionaries with `start`, `end` and `targets`. Dates are ISO date
+        dictionaries with `start`, `end` and `targets`, and optionally `features`.
+        Dates are ISO date
         strings or dates. Pass `end=None` if the final regime has no known end.
         `targets` is an ordered list of target categories in `df`.
         IDs are retained and regimes are processed by start date.
         Output intervals must not overlap. An empty target list skips a regime.
+
+        `features` selects what the regime is trained on:
+
+        - absent or None: the regime uses the default `features`;
+        - a list of categories: the regime uses exactly these, in this order;
+        - an empty list: the regime is skipped, with `skip_reason` "no_features".
+
+        A regime fitted before some features existed can therefore use the
+        features that did, instead of waiting for the latest-starting feature
+        to accumulate enough history.
 
         Target selection, history counts and fitting all use the same input
         rows. A closed regime uses dates strictly before its calendar `end`
@@ -95,6 +108,16 @@ class DynamicSignalOptimizer:
         or targets respectively. False keeps remaining missing values. Rows
         with all features missing are always dropped. Default is True.
 
+    Attributes
+    ----------
+    features : list of str
+        Every feature named by the default or by any regime: the default features
+        first, then each regime's own features in start-date order, by first
+        appearance. These are the feature columns of the result tables.
+    regime_features : dict
+        The features each regime is trained on, keyed by regime ID and ordered by
+        regime start date.
+
     Notes
     -----
     Each regime uses its constituents' available history, including observations
@@ -105,9 +128,20 @@ class DynamicSignalOptimizer:
     The threshold is `min_periods` from `calculate_predictions`, even when the
     analysis frequency is not monthly.
 
-    Each child receives `xcats=features + available_targets` and
+    Each child receives `xcats=regime_features + available_targets` and
     `n_targets=len(available_targets)`. The target count can change between regimes;
     callers do not supply a separate candidate list or target count.
+
+    A category cannot be a feature in one regime and a target in another: the
+    features named anywhere must not overlap the candidate targets. A feature named
+    by a regime must have rows inside that regime's input window, exactly as for
+    the default features: the child optimizer raises if one is missing, and the
+    error propagates. Choose each regime's features from what exists before it
+    starts.
+
+    The result tables keep one column per feature in `features`. A feature a regime
+    does not use is 0 in `get_selected_features` and NaN in
+    `get_feature_importances`, which already uses NaN for "unavailable".
 
     The child derives its learning dates after aggregation,
     lagging and missing-data handling. The latest learning date on or before
@@ -141,6 +175,20 @@ class DynamicSignalOptimizer:
     ... )
     >>> signals = optimizer.get_optimized_signals("signal")
     >>> report = optimizer.get_regimes("signal")
+
+    If a third feature F3 only starts after the first regime has begun, train that
+    regime on F1 and F2 alone. Q2 and Q3 use all three, Q3 through the default:
+
+    >>> optimizer = DynamicSignalOptimizer(
+    ...     df, features=["F1", "F2", "F3"],
+    ...     regimes={
+    ...         "Q1": {"start": "2018-12-31", "end": "2019-03-31", "targets": ["Y"],
+    ...                "features": ["F1", "F2"]},
+    ...         "Q2": {"start": "2019-03-31", "end": "2019-06-30", "targets": ["Y", "Z"],
+    ...                "features": ["F1", "F2", "F3"]},
+    ...         "Q3": {"start": "2019-06-30", "end": "2019-09-30", "targets": ["Y", "Z"]},
+    ...     },
+    ... )
     """
 
     _RESULT_TABLES = (
@@ -155,8 +203,8 @@ class DynamicSignalOptimizer:
     def __init__(
         self,
         df: pd.DataFrame,
-        features: List[str],
-        regimes: _RegimeInput,
+        features: Optional[List[str]] = None,
+        regimes: Optional[_RegimeInput] = None,
         cids: Optional[List[str]] = None,
         start: Optional[str] = None,
         end: Optional[str] = None,
@@ -167,6 +215,8 @@ class DynamicSignalOptimizer:
         generate_labels: Optional[Callable] = None,
         drop_nas: Union[bool, str] = True,
     ) -> None:
+        if regimes is None:
+            raise TypeError("regimes is required: pass a non-empty dict of regimes.")
         self.config = _InputConfig(features=features, cids=cids, regimes=regimes)
         self._optimizer_options = {
             "start": start,
@@ -183,7 +233,8 @@ class DynamicSignalOptimizer:
         if "value" not in df.columns:
             raise ValueError("df must contain a value column.")
         self.df = QuantamentalDataFrame(df)
-        self.features = self.config.features
+        self.features = self.config.all_features
+        self.regime_features = self.config.regime_features
         self.targets = self.config.candidate_targets
         self.cids = self.config.cids
         for column, requested in (("xcat", self.features), ("cid", self.cids)):
@@ -203,7 +254,7 @@ class DynamicSignalOptimizer:
             raise ValueError(
                 "No data remains after selecting categories, cids and dates."
             )
-        for table, frame in _empty_result_tables(self.config.features).items():
+        for table, frame in _empty_result_tables(self.features).items():
             setattr(self, table, frame)
         self.store_correlations = False
         self.optimizers: Dict[str, Dict[_RegimeId, SignalOptimizer]] = {}
@@ -321,7 +372,9 @@ class DynamicSignalOptimizer:
         -------
         pd.DataFrame
             Regimes indexed by their original IDs, sorted by start date. Plan
-            columns are `start`, `end` and `targets`. A completed
+            columns are `start`, `end`, `targets` and `features`, the features
+            each regime is trained on, whether named by the regime or inherited
+            from the default. A completed
             process also includes `available_targets`, `missing_targets`,
             `history_months`, `first_prediction`, `status` and `skip_reason`.
             Dates in the plan are the supplied dates, before business-day rollback.
@@ -342,6 +395,7 @@ class DynamicSignalOptimizer:
                 start=pd.Timestamp(regime.start),
                 end=pd.Timestamp(regime.end),
                 targets=tuple(regime.targets),
+                features=tuple(self.regime_features[key]),
             )
             for key, regime in self.config.regimes.items()
         ]
@@ -431,9 +485,10 @@ class DynamicSignalOptimizer:
         -------
         pd.DataFrame
             Copy of the indicators at retained retraining dates, with columns
-            `real_date`, `name` and one column per input feature. A value
+            `real_date`, `name` and one column per feature in `features`. A value
             of 1 indicates a feature identified as an input to the final
-            estimator; 0 indicates it was not identified as such.
+            estimator; 0 indicates it was not identified as such, including
+            features the record's regime does not use.
         """
         return self._get_result("selected_ftrs", name)
 
@@ -441,7 +496,7 @@ class DynamicSignalOptimizer:
         self, name: Optional[Union[str, List[str]]] = None
     ) -> pd.DataFrame:
         """
-        Return feature importances or coefficients across vintages.000
+        Return feature importances or coefficients across vintages.
 
         Parameters
         ----------
@@ -453,14 +508,15 @@ class DynamicSignalOptimizer:
         -------
         pd.DataFrame
             Copy of importances at retained retraining dates, with columns
-            `real_date`, `name` and one column per input feature. Named
+            `real_date`, `name` and one column per feature in `features`. Named
             selections are sorted by date.
 
         Notes
         -----
         Availability depends on the selected estimator exposing
         `feature_importances_` or `coef_` and on feature-name recovery
-        through any pipeline. Unavailable values are NaN. The child averages
+        through any pipeline. Unavailable values are NaN, including those of
+        features the record's regime does not use. The child averages
         coefficients across targets when their shape matches its target count;
         these are not separate per-target coefficient tables.
         """
@@ -541,7 +597,7 @@ class DynamicSignalOptimizer:
                 results = parallel(
                     delayed(_fit_vintage)(
                         df=worker_df,
-                        features=self.features,
+                        features=self.regime_features[key],
                         cids=self.cids,
                         regime=regime,
                         init_options=self._optimizer_options,
@@ -549,7 +605,7 @@ class DynamicSignalOptimizer:
                         models=models,
                         run_options=run_options,
                     )
-                    for regime in regimes.values()
+                    for key, regime in regimes.items()
                 )
                 for key, result in zip(regimes, results):
                     if result.optimizer is not None:
@@ -572,6 +628,8 @@ class DynamicSignalOptimizer:
             for table in self._RESULT_TABLES:
                 frame = getattr(result.optimizer, table)
                 frame = frame.loc[regime.output_mask(frame["real_date"])].copy()
+                if table in _FEATURE_TABLE_FILLS:
+                    frame = _on_all_features(frame, self.features, table)
                 if (
                     table == "preds"
                     and len(self.targets) > 1
@@ -582,7 +640,7 @@ class DynamicSignalOptimizer:
                     )
                 pieces[table].append(frame)
 
-        tables = _empty_result_tables(self.config.features)
+        tables = _empty_result_tables(self.features)
         for table, frames in pieces.items():
             if not frames:
                 continue
@@ -689,6 +747,7 @@ class _RegimeConfig(BaseModel, extra="forbid"):
     start: date
     end: Optional[date]
     targets: List[StrictStr]
+    features: Optional[List[StrictStr]] = None
 
     @property
     def effective_end(self) -> date:
@@ -701,6 +760,8 @@ class _RegimeConfig(BaseModel, extra="forbid"):
             raise ValueError("Regime start must precede end.")
         if len(self.targets) != len(set(self.targets)):
             raise ValueError("Regime targets must not contain duplicates.")
+        if self.features is not None and len(self.features) != len(set(self.features)):
+            raise ValueError("Regime features must not contain duplicates.")
         return self
 
     def last_input_date(self, global_end: Optional[str]) -> date:
@@ -724,7 +785,7 @@ class _RegimeConfig(BaseModel, extra="forbid"):
 class _InputConfig(BaseModel, extra="forbid"):
     """Validate candidates and retain separate, ordered regimes with their IDs."""
 
-    features: List[StrictStr] = Field(min_length=1)
+    features: Optional[List[StrictStr]] = None
     cids: Optional[List[StrictStr]] = None
     regimes: Dict[Union[StrictStr, StrictInt], _RegimeConfig] = Field(min_length=1)
 
@@ -736,9 +797,27 @@ class _InputConfig(BaseModel, extra="forbid"):
             )
         )
 
+    @property
+    def regime_features(self) -> Dict[Union[str, int], List[str]]:
+        """Each regime's features, with the default applied where it names none."""
+        return {
+            key: list(self.features if regime.features is None else regime.features)
+            for key, regime in self.regimes.items()
+        }
+
+    @property
+    def all_features(self) -> List[str]:
+        """The default features first, then each regime's own in schedule order."""
+        own = (
+            feature
+            for regime in self.regimes.values()
+            for feature in (regime.features or [])
+        )
+        return list(dict.fromkeys([*(self.features or []), *own]))
+
     @model_validator(mode="after")
     def check_members(self) -> _InputConfig:
-        if len(set(self.features)) != len(self.features):
+        if self.features is not None and len(set(self.features)) != len(self.features):
             raise ValueError("features must not contain duplicates.")
         self.regimes = dict(
             sorted(self.regimes.items(), key=lambda item: item[1].start)
@@ -749,7 +828,16 @@ class _InputConfig(BaseModel, extra="forbid"):
                 raise ValueError("Only the final regime can have end=None.")
             if current.start < previous.end:
                 raise ValueError("Regime output intervals must not overlap.")
-        overlap = set(self.features).intersection(self.candidate_targets)
+        if self.features is None:
+            for key, regime in self.regimes.items():
+                if regime.features is None:
+                    raise ValueError(
+                        f"Regime {key!r} has no features and no default features "
+                        "were supplied."
+                    )
+        if not self.all_features:
+            raise ValueError("At least one feature is required.")
+        overlap = set(self.all_features).intersection(self.candidate_targets)
         if overlap:
             raise ValueError(
                 f"Features and targets must not overlap: {sorted(overlap)}"
@@ -805,6 +893,9 @@ def _fit_vintage(
     """Select the regime's inputs, check their history and fit a child optimizer."""
     targets = regime.targets
     result = _RegimeResult(targets=tuple(targets))
+    if not features:
+        result.skip_reason = "no_features"
+        return result
     options = init_options.copy()
     run_options = deepcopy(run_options)
     options["end"] = regime.last_input_date(options.get("end")).isoformat()
@@ -854,6 +945,24 @@ def _fit_vintage(
     )
     result.optimizer = optimizer
     return result
+
+
+# Feature-indexed tables, with the value and dtype of a feature a regime does not use.
+_FEATURE_TABLE_FILLS = {
+    "feature_importances": (float("nan"), "float32"),
+    "selected_ftrs": (0, "int64"),
+}
+
+
+def _on_all_features(
+    frame: pd.DataFrame, features: List[str], table: str
+) -> pd.DataFrame:
+    """Give a child's feature table one column per feature, in the combined order."""
+    value, dtype = _FEATURE_TABLE_FILLS[table]
+    for feature in features:
+        if feature not in frame.columns:
+            frame[feature] = pd.Series(value, index=frame.index, dtype=dtype)
+    return frame[["real_date", "name", *features]]
 
 
 def _empty_result_tables(features: List[str]) -> Dict[str, pd.DataFrame]:

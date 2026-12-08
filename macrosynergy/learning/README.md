@@ -18,9 +18,10 @@ and classes to build a bridge between tradable economics and machine learning.
 ## Changing portfolio targets
 
 `DynamicSignalOptimizer` wraps one `SignalOptimizer` per explicit regime. Supply a
-single JPMaQS dataframe containing the fixed features and all available target
-histories, a list of feature categories, and a mapping of regime IDs to dates and
-target names. The regime mapping is required and must be nonempty. The wrapper
+single JPMaQS dataframe containing every feature and all available target
+histories, an optional default list of feature categories, and a mapping of regime
+IDs to dates, target names and, optionally, their own features. The regime mapping
+is required and must be nonempty. The wrapper
 derives the candidate targets from that mapping and
 handles per-regime input preparation, history checks, prediction starts and output
 slicing. Pydantic validates the inputs; a dataclass carries each run's outcome.
@@ -80,10 +81,48 @@ print(report[["status", "missing_targets", "skip_reason"]])
 
 Each regime preserves its ID and its supplied target order. Regimes are sorted by
 start date, must not overlap, and remain separate even when their target lists are
-identical. Gaps between regimes produce no signals. Each child receives the fixed
-features followed by that regime's available targets, with `n_targets` set to the
+identical. Gaps between regimes produce no signals. Each child receives that regime's
+features followed by its available targets, with `n_targets` set to the
 number of available targets. No separate candidate list or target count is needed.
 This `regimes` mapping replaces the earlier date-to-list `target_schedule` interface.
+
+### Regime-specific features
+
+The default `features` list applies to every regime. A regime can name its own with
+a `features` key, so a regime fitted before some features existed uses the features
+that did, instead of waiting for the latest-starting feature to accumulate history:
+
+```python
+optimizer = DynamicSignalOptimizer(
+    df,
+    features=["F1", "F2", "F3"],  # Default, optional if every regime names its own.
+    regimes={
+        # Predates F3, so it is trained on F1 and F2 only.
+        "Q1": {"start": "2018-12-31", "end": "2019-03-31", "targets": ["Y"],
+               "features": ["F1", "F2"]},
+        "Q2": {"start": "2019-03-31", "end": "2019-06-30", "targets": ["Y", "Z"],
+               "features": ["F1", "F2", "F3"]},
+        # Names no features, so it uses the default.
+        "Q3": {"start": "2019-06-30", "end": "2019-09-30", "targets": ["Y", "Z"]},
+    },
+)
+```
+
+- `features` absent or `None` uses the default; a list uses exactly those categories, in
+  that order; an empty list skips the regime with `skip_reason` `"no_features"`. With no
+  default, every regime must name its own.
+- A category cannot be a feature in one regime and a target in another. Features
+  named anywhere, by the default or a regime, must exist in `df` and must not overlap the
+  candidate targets.
+- A feature a regime names must have rows inside that regime's input window, as for
+  the default features. The child raises if one is missing and the error propagates, so
+  choose each regime's features from what exists before it starts.
+- `optimizer.features` lists every named feature (default first, then each regime's own in
+  start-date order) and `optimizer.regime_features` the list each regime is trained on.
+  `get_regimes()` has a `features` column with the latter.
+- Result tables keep one column per feature in `optimizer.features`. A feature a regime
+  does not use is `0` in `get_selected_features()` and `NaN` in
+  `get_feature_importances()`.
 
 ### Regime dates
 
@@ -132,7 +171,8 @@ hide it.
 
 `get_regimes()` returns the original plan. `get_regimes(process_name)` adds available
 and missing targets, history-month counts, first prediction boundaries, status and
-skip reason. Empty target lists and entirely unavailable target sets are skipped.
+skip reason. Empty target lists, entirely unavailable target sets and empty feature
+lists are skipped.
 If all regimes are skipped, the process stores empty outputs and a complete report.
 A successful rerun replaces that process's outputs, children and report; a failed
 run preserves previously published results.
@@ -154,8 +194,7 @@ inherited `run`, `X`, `y` or plotting methods.
 
 For ordinary fixed-target fits, use `SignalOptimizer` directly. This wrapper
 always derives targets from `regimes`; omitting it, passing None or supplying an
-empty mapping raises an error. Dynamic features and cross-sections remain outside
-this version.
+empty mapping raises an error. Cross-sections stay fixed across regimes.
 
 A self-contained example with seeded synthetic data is available at the bottom of
 `dynamic_signal_optimizer.py` under `if __name__ == "__main__":`.

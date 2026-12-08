@@ -461,6 +461,8 @@ def test_regimes_cannot_be_omitted():
     df, _ = make_panel("M")
     with pytest.raises(TypeError, match="regimes"):
         DynamicSignalOptimizer(df, features=["F1"])
+    with pytest.raises(TypeError, match="regimes"):
+        DynamicSignalOptimizer(df, features=["F1"], regimes=None)
 
 
 def test_standalone_targets_are_not_accepted():
@@ -471,20 +473,22 @@ def test_standalone_targets_are_not_accepted():
         )
 
 
-def manual_notebook_run(df, details, *, freq="M", lag=1, test_size=3, **kwargs):
+def manual_notebook_run(
+    df, details, *, features=("F1", "F2"), freq="M", lag=1, test_size=3, **kwargs
+):
     """Reproduce the original notebook's two-pass preparation for a closed regime."""
     regime_data = df.loc[(df.cid == "A") & (df.real_date <= details["end"])]
     returns = regime_data.loc[regime_data.xcat.isin(details["targets"])]
     if returns.real_date.dt.to_period("M").nunique() < 5:
         return None
     targets = [target for target in details["targets"] if target in set(returns.xcat)]
-    features = regime_data.loc[regime_data.xcat.isin(["F1", "F2"])]
-    inputs = pd.concat([features, returns], ignore_index=True)
+    feature_rows = regime_data.loc[regime_data.xcat.isin(features)]
+    inputs = pd.concat([feature_rows, returns], ignore_index=True)
     last_input_day = pd.Timestamp(details["end"]) - pd.Timedelta(days=1)
     inputs = inputs.loc[inputs.real_date <= last_input_day]
     child = SignalOptimizer(
         inputs,
-        ["F1", "F2"] + targets,
+        list(features) + targets,
         cids=["A"],
         n_targets=len(targets),
         freq=freq,
@@ -571,7 +575,8 @@ def test_plan_preserves_ids_target_order_and_separate_identical_regimes():
     ):
         optimizer = make_dynamic(df, regimes)
         plan = optimizer.get_regimes()
-    assert list(plan.columns) == ["start", "end", "targets"]
+    assert list(plan.columns) == ["start", "end", "targets", "features"]
+    assert list(plan.features) == [("F1", "F2"), ("F1", "F2")]
     assert list(plan.index) == ["summer", 17]
     assert list(plan.targets) == [("Z", "Y"), ("Z", "Y")]
     assert plan.loc["summer", "start"] == pd.Timestamp("2018-06-30")
@@ -589,7 +594,6 @@ def test_plan_preserves_ids_target_order_and_separate_identical_regimes():
 @pytest.mark.parametrize(
     "bad",
     [
-        None,
         {},
         {"a": {"start": "2018-06-30", "targets": ["Y"]}},
         {
@@ -1058,3 +1062,197 @@ def test_report_is_a_copy_and_unrun_process_is_rejected():
     report = optimizer.get_regimes("signal")
     report.loc["summer", "status"] = "changed"
     assert optimizer.get_regimes("signal").loc["summer", "status"] == "fitted"
+
+
+# Regime-specific features.
+
+
+def make_late_feature_panel(start="2018-07-02"):
+    """Add a third feature that only starts after the early regime's first fit date."""
+    df, _ = make_panel("M")
+    late = df.loc[df.xcat == "F2"].copy()
+    late["xcat"] = "F3"
+    late["value"] = np.random.RandomState(5).normal(size=len(late))
+    return pd.concat([df, late.loc[late.real_date >= start]], ignore_index=True)
+
+
+def make_late_feature_regimes(early_features=("F1", "F2")):
+    early = {"start": "2018-06-30", "end": "2018-09-30", "targets": ["Y"]}
+    if early_features is not None:
+        early["features"] = list(early_features)
+    return {
+        "early": early,
+        "late": {"start": "2019-03-31", "end": "2019-06-30", "targets": ["Y", "Z"]},
+    }
+
+
+def make_late_dynamic(df, regimes=None, **kwargs):
+    options = dict(features=["F1", "F2", "F3"], cids=["A"], freq="M")
+    options.update(kwargs)
+    return DynamicSignalOptimizer(
+        df,
+        regimes=make_late_feature_regimes() if regimes is None else regimes,
+        **options,
+    )
+
+
+def test_regimes_are_trained_on_their_own_features_and_match_native_runs():
+    df = make_late_feature_panel()
+    regimes = make_late_feature_regimes()
+    optimizer = make_late_dynamic(df, regimes)
+    assert optimizer.features == ["F1", "F2", "F3"]
+    assert optimizer.regime_features == {
+        "early": ["F1", "F2"],
+        "late": ["F1", "F2", "F3"],
+    }
+    plan = optimizer.get_regimes()
+    assert list(plan.columns) == ["start", "end", "targets", "features"]
+    assert list(plan.features) == [("F1", "F2"), ("F1", "F2", "F3")]
+
+    calculate(optimizer, test_size=3)
+    children = optimizer.optimizers["signal"]
+    assert children["early"].xcats == ["F1", "F2", "Y"]
+    assert children["late"].xcats == ["F1", "F2", "F3", "Y", "Z"]
+    for key, features in optimizer.regime_features.items():
+        ordinary = manual_notebook_run(df, regimes[key], features=features)
+        pd.testing.assert_frame_equal(children[key].X, ordinary.X)
+        for table in optimizer._RESULT_TABLES:
+            pd.testing.assert_frame_equal(
+                getattr(children[key], table), getattr(ordinary, table)
+            )
+    assert list(optimizer.get_regimes("signal").features) == list(plan.features)
+
+
+def test_a_regime_fits_on_features_that_exist_when_the_default_cannot():
+    df = make_late_feature_panel()
+    default = calculate(make_late_dynamic(df, make_late_feature_regimes(None)))
+    report = default.get_regimes("signal")
+    assert report.loc["early", "skip_reason"] == "no_prediction_periods"
+    assert report.loc["late", "status"] == "fitted"
+
+    own = calculate(make_late_dynamic(df))
+    report = own.get_regimes("signal")
+    assert list(report.status) == ["fitted", "fitted"]
+    assert report.loc["early", "first_prediction"] == pd.Timestamp("2018-06-29")
+    assert own.preds.real_date.min() == pd.Timestamp("2018-06-29")
+
+
+def test_result_tables_have_one_column_per_feature_with_unused_features_filled():
+    optimizer = calculate(make_late_dynamic(make_late_feature_panel()), test_size=3)
+    columns = ["real_date", "name", "F1", "F2", "F3"]
+    selected = optimizer.get_selected_features("signal")
+    importances = optimizer.get_feature_importances("signal")
+    for table in (selected, importances):
+        assert list(table.columns) == columns
+    assert set(selected[["F1", "F2", "F3"]].dtypes) == {np.dtype("int64")}
+    assert set(importances[["F1", "F2", "F3"]].dtypes) == {np.dtype("float32")}
+
+    early = pd.Timestamp("2018-09-30")
+    assert (selected.loc[selected.real_date < early, "F3"] == 0).all()
+    assert importances.loc[importances.real_date < early, "F3"].isna().all()
+    assert importances.loc[importances.real_date < early, ["F1", "F2"]].notna().all(
+        axis=None
+    )
+    assert (selected.loc[selected.real_date >= early, "F3"] == 1).all()
+    assert importances.loc[importances.real_date >= early, "F3"].notna().all()
+    assert not optimizer.get_feature_correlations().columns.empty
+
+
+def test_empty_feature_list_skips_a_regime_without_a_learner():
+    df = make_late_feature_panel()
+    regimes = make_late_feature_regimes(early_features=())
+    optimizer = make_late_dynamic(df, regimes)
+    assert optimizer.regime_features["early"] == []
+    calculate(optimizer, test_size=3)
+    report = optimizer.get_regimes("signal")
+    assert report.loc["early", "status"] == "skipped"
+    assert report.loc["early", "skip_reason"] == "no_features"
+    assert report.loc["early", "features"] == ()
+    assert report.loc["late", "status"] == "fitted"
+    assert list(optimizer.optimizers["signal"]) == ["late"]
+    assert optimizer.preds.real_date.min() >= pd.Timestamp("2019-03-29")
+
+    only_empty = {"early": regimes["early"]}
+    with patch(
+        f"{MODULE}.SignalOptimizer", side_effect=AssertionError("Unexpected learner")
+    ):
+        skipped = calculate(make_late_dynamic(df, only_empty))
+    assert skipped.get_optimized_signals("signal").empty
+    assert skipped.get_regimes("signal").loc["early", "skip_reason"] == "no_features"
+
+
+def test_default_features_are_optional_when_every_regime_names_its_own():
+    df = make_late_feature_panel()
+    regimes = make_late_feature_regimes()
+    regimes["late"]["features"] = ["F3", "F1"]
+    optimizer = make_late_dynamic(df, regimes, features=None)
+    assert optimizer.features == ["F1", "F2", "F3"]
+    assert optimizer.regime_features["late"] == ["F3", "F1"]
+    calculate(optimizer, test_size=3)
+    assert optimizer.optimizers["signal"]["late"].xcats == ["F3", "F1", "Y", "Z"]
+    selected = optimizer.get_selected_features("signal")
+    assert list(selected.columns) == ["real_date", "name", "F1", "F2", "F3"]
+    assert (selected.loc[selected.real_date >= "2019-03-29", "F2"] == 0).all()
+
+
+def test_feature_union_lists_defaults_first_then_regimes_by_start_date():
+    df = make_late_feature_panel()
+    regimes = make_late_feature_regimes()
+    regimes["early"]["features"] = ["F1", "F2"]
+    regimes["late"]["features"] = ["F3", "F1"]
+    regimes = dict(reversed(list(regimes.items())))
+    optimizer = make_late_dynamic(df, regimes, features=["F2"])
+    assert optimizer.features == ["F2", "F1", "F3"]
+    assert list(optimizer.regime_features) == ["early", "late"]
+
+
+@pytest.mark.parametrize(
+    "default,early_features",
+    [
+        (None, None),  # No default for a regime that names nothing.
+        ([], None),  # Nothing named anywhere.
+        (["F1", "F1"], ["F1"]),
+        (["F1"], ["F2", "F2"]),
+        (["F1"], "F2"),
+        (["F1"], [2]),
+        (["F1"], ["Z"]),  # Z is a target of the other regime.
+        (["Z"], ["F1"]),
+    ],
+)
+def test_invalid_regime_features_are_rejected_before_fitting(default, early_features):
+    df = make_late_feature_panel()
+    regimes = make_late_feature_regimes(early_features=None)
+    if early_features is not None:
+        regimes["early"]["features"] = early_features
+    with patch(
+        f"{MODULE}.SignalOptimizer", side_effect=AssertionError("Unexpected learner")
+    ):
+        with pytest.raises(ValidationError):
+            make_late_dynamic(df, regimes, features=default)
+
+
+def test_features_named_by_a_regime_must_exist_in_the_data():
+    df = make_late_feature_panel()
+    regimes = make_late_feature_regimes(early_features=("F1", "F4"))
+    with pytest.raises(ValueError, match="Unknown xcat values: \\['F4'\\]"):
+        make_late_dynamic(df, regimes)
+
+
+def test_a_regime_feature_without_rows_in_its_input_window_raises():
+    # F3 first appears after the early regime ends, so its window holds no F3 rows.
+    df = make_late_feature_panel(start="2018-11-01")
+    optimizer = make_late_dynamic(df, make_late_feature_regimes(("F1", "F3")))
+    with pytest.raises(ValueError, match="F3"):
+        calculate(optimizer)
+    assert optimizer.optimizers == {}
+
+
+def test_parallel_regimes_with_their_own_features_match_serial():
+    if cpu_count() < 2:
+        pytest.skip("Requires two cores")
+    df = make_late_feature_panel()
+    serial = calculate(make_late_dynamic(df), test_size=3)
+    parallel = calculate(make_late_dynamic(df), test_size=3, n_jobs_vintages=2)
+    for table in serial._RESULT_TABLES:
+        pd.testing.assert_frame_equal(getattr(serial, table), getattr(parallel, table))
+    assert list(parallel.optimizers["signal"]) == ["early", "late"]
