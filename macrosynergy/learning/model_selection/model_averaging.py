@@ -475,6 +475,7 @@ if __name__ == "__main__":
     from macrosynergy.management.simulate import make_qdf
 
     from sklearn.linear_model import Ridge, Lasso
+    from sklearn.ensemble import RandomForestRegressor
 
     cids = ["AUD", "CAD", "GBP", "USD"]
     xcats = ["XR", "CRY", "GROWTH", "INFL"]
@@ -527,6 +528,7 @@ if __name__ == "__main__":
             ("lasso.1", Lasso(alpha = 0.1), {}),
             ("lasso.01", Lasso(alpha = 0.01), {}),
             ("lasso.001", Lasso(alpha = 0.001), {}),
+            ("rf1", RandomForestRegressor(), {}),
         ],
         scoring = make_scorer(r2_score, greater_is_better=True),
         cv = ExpandingKFoldPanelSplit(n_splits = 5),
@@ -536,4 +538,5 @@ if __name__ == "__main__":
 
     model.predict(X_train)
 
-    print(model.weights_)   
+    print(model.weights_)
+    print(model.coef_)

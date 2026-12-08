@@ -733,49 +733,43 @@ def _validate_groups(
 
 
 if __name__ == "__main__":
-    import macrosynergy.management as msm
-    from macrosynergy.management.simulate import make_qdf
+    # Simulate a monthly panel with two distinct clusters
+    rng = np.random.default_rng(42)
 
-    cids = ["AUD", "CAD", "GBP", "USD"]
-    xcats = ["XR", "CRY", "GROWTH", "INFL"]
-    cols = ["earliest", "latest", "mean_add", "sd_mult", "ar_coef", "back_coef"]
-
-    """Example: Unbalanced panel """
-
-    df_cids = pd.DataFrame(
-        index=cids, columns=["earliest", "latest", "mean_add", "sd_mult"]
-    )
-    df_cids.loc["AUD"] = ["2002-01-01", "2020-12-31", 0, 1]
-    df_cids.loc["CAD"] = ["2003-01-01", "2020-12-31", 0, 1]
-    df_cids.loc["GBP"] = ["2000-01-01", "2020-12-31", 0, 1]
-    df_cids.loc["USD"] = ["2000-01-01", "2020-12-31", 0, 1]
-
-    df_xcats = pd.DataFrame(index=xcats, columns=cols)
-    df_xcats.loc["XR"] = ["2000-01-01", "2020-12-31", 0.1, 1, 0, 0.3]
-    df_xcats.loc["CRY"] = ["2000-01-01", "2020-12-31", 1, 2, 0.95, 1]
-    df_xcats.loc["GROWTH"] = ["2000-01-01", "2020-12-31", 1, 2, 0.9, 1]
-    df_xcats.loc["INFL"] = ["2000-01-01", "2020-12-31", -0.1, 2, 0.8, 0.3]
-
-    dfd = make_qdf(df_cids, df_xcats, back_ar=0.75)
-    dfd["grading"] = np.ones(dfd.shape[0])
-    black = {
-        "GBP": (
-            pd.Timestamp(year=2009, month=1, day=1),
-            pd.Timestamp(year=2012, month=6, day=30),
-        ),
-        "CAD": (
-            pd.Timestamp(year=2015, month=1, day=1),
-            pd.Timestamp(year=2100, month=1, day=1),
-        ),
+    features = ["CRY", "GROWTH", "INFL"]
+    true_groups = {
+        "DM": ["AUD", "CAD", "EUR", "GBP", "USD"],
+        "EM": ["BRL", "INR", "MXN", "TRY", "ZAR"],
     }
+    true_slopes = {"DM": np.array([0.5, 0.0, -0.3]), "EM": np.array([0.0, 0.4, 0.3])}
+    dates = pd.date_range("2000-01-01", "2020-12-01", freq="MS")
 
-    train = msm.categories_df(
-        df=dfd, xcats=xcats, cids=cids, val="value", blacklist=black, freq="M", lag=1
-    ).dropna()
+    X_parts, y_parts = [], []
+    for group, group_cids in true_groups.items():
+        common_shock = rng.normal(size=len(dates))
+        for cid in group_cids:
+            start = rng.integers(0, 60)
+            n_dates = len(dates) - start
+            slopes = true_slopes[group] + rng.normal(scale=0.1, size=len(features))
+            X_cid = rng.normal(size=(n_dates, len(features)))
+            y_cid = (
+                X_cid @ slopes
+                + common_shock[start:]
+                + rng.normal(scale=0.5, size=n_dates)
+            )
+            index = pd.MultiIndex.from_product(
+                [[cid], dates[start:]], names=["cid", "real_date"]
+            )
+            X_parts.append(pd.DataFrame(X_cid, index=index, columns=features))
+            y_parts.append(pd.Series(y_cid, index=index, name="XR"))
 
-    # Regressor
-    X_train = train.drop(columns=["XR"])
-    y_train = np.sign(train["XR"])
+    X_train = pd.concat(X_parts)
+    y_train = pd.concat(y_parts)
 
-    glr = HierarchicalRegression().fit(X_train, y_train)
-    print(glr.predict(X_train))
+    model = HierarchicalRegression(
+        groups="cluster",
+        n_clusters=2,
+        local_lambda=1,
+        group_lambda=0.1,
+        global_lambda=0.1,
+    ).fit(X_train, y_train)
