@@ -116,7 +116,7 @@ class BaseRegressionSystem(BaseEstimator, RegressorMixin, ABC):
             X_section = X.xs(section, level=0, drop_level=False)
             y_section = y.xs(section, level=0, drop_level=False)
 
-            unique_dates = sorted(X_section.index.unique())
+            unique_dates = X_section.index.unique().sort_values()
             num_dates = len(unique_dates)
             # Skip cross-sections with insufficient samples
             if not self._check_xs_dates(self.min_xs_samples, num_dates):

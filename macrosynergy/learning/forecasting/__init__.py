@@ -8,6 +8,7 @@ from .linear_model import (
     ModifiedSignWeightedLinearRegression,
     ModifiedTimeWeightedLinearRegression,
     GlobalLocalRegression,
+    HierarchicalRegression,
     LinearMultiTargetRegression,
 )
 
@@ -96,6 +97,7 @@ __all__ = [
     "FIExtractor",
     "DataFrameTransformer",
     "GlobalLocalRegression",
+    "HierarchicalRegression",
     "CountryByCountryRegression",
     "TimeWeightedWrapper",
     "PLSTransformer",
