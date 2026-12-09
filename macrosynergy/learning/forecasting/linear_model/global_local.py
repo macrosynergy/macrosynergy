@@ -1,4 +1,6 @@
-import numpy as np 
+import warnings
+
+import numpy as np
 import pandas as pd
 
 from sklearn.base import BaseEstimator, RegressorMixin
@@ -9,6 +11,10 @@ class GlobalLocalRegression(BaseEstimator, RegressorMixin):
     Linear panel model with hierarchical shrinkage of country-specific (local) coefficients 
     towards unknown global coefficients. Learning means that both country-specific and 
     global coefficients are estimated from data.
+
+    .. deprecated::
+        `GlobalLocalRegression` is deprecated and will be removed in a future release.
+        Use `HierarchicalRegression` instead.
 
     Parameters
     ----------
@@ -48,6 +54,13 @@ class GlobalLocalRegression(BaseEstimator, RegressorMixin):
             L(\{\beta_i\}_{i=1}^{C}, \beta) = \frac{1}{C} \sum_{i = 1}^{C} \left [ \frac{1}{n_{i}}  \sum_{t=1}^{n_{i}} (y_{it} - x_{it}^{\intercal} \beta_{i})^2 \right ] + \lambda_{\text{local}} \sum_{i=1}^{C} ||\beta_i - \beta||_{2}^{2} + \lambda_{\text{global}} ||\beta||_{2}^{2}
     """
     def __init__(self, local_lambda = 1, global_lambda = 1, positive = False, fit_intercept = True, min_xs_samples = 36):
+        warnings.warn(
+            "`GlobalLocalRegression` is deprecated and will be removed in a future "
+            "release. Use `HierarchicalRegression` instead.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+
         # Attributes
         self.local_lambda = local_lambda
         self.global_lambda = global_lambda
