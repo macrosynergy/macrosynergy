@@ -15,7 +15,7 @@ from macrosynergy.learning.forecasting.model_systems.base_regression_system impo
 from macrosynergy.management.types import QuantamentalDataFrame
 from macrosynergy.learning import ExpandingFrequencyPanelSplit
 from macrosynergy.learning.sequential import BasePanelLearner
-from macrosynergy.management import categories_df, reduce_df, update_df
+from macrosynergy.management import categories_df, reduce_df
 from macrosynergy.management.utils.df_utils import (
     concat_categorical,
     _insert_as_categorical,
@@ -108,8 +108,9 @@ class BetaEstimator(BasePanelLearner):
                 raise TypeError("cids must be a list.")
             if not all(isinstance(cid, str) for cid in cids):
                 raise TypeError("All elements in cids must be strings.")
+            available_cids = set(df["cid"].unique())
             for cid in cids:
-                if cid not in df["cid"].unique():
+                if cid not in available_cids:
                     raise ValueError(f"{cid} not in the dataframe.")
 
         if not isinstance(benchmark_return, str):
@@ -125,33 +126,30 @@ class BetaEstimator(BasePanelLearner):
         else:
             raise TypeError("xcats must be a string or a list of a single xcat.")
 
-        # Create pseudo-panel
-        dfx = pd.DataFrame(columns=["real_date", "cid", "xcat", "value"])
-
         self.benchmark_return = benchmark_return
         self.benchmark_cid, self.benchmark_xcat = benchmark_return.split("_", 1)
 
-        for cid in cids:
-            # Extract cross-section contract returns
-            dfa = reduce_df(
-                df=df,
-                xcats=xcats if isinstance(xcats, list) else [xcats],
-                cids=[cid],
-            )
-            # Extract benchmark returns
-            dfb = reduce_df(
-                df=df,
-                xcats=[self.benchmark_xcat],
-                cids=[self.benchmark_cid],
-            )
+        # Create pseudo-panel
+        pseudo_cids = [f"{cid}v{self.benchmark_cid}" for cid in cids]
 
-            # Combine contract and benchmark returns and rename cross-section identifier
-            # in order to match the benchmark return with each cross section in a pseudo
-            # panel
-            df_cid = pd.concat([dfa, dfb], axis=0)
-            df_cid["cid"] = f"{cid}v{self.benchmark_cid}"
+        dfa = reduce_df(df=df, xcats=xcats, cids=cids)
+        dfb = reduce_df(df=df, xcats=[self.benchmark_xcat], cids=[self.benchmark_cid])
 
-            dfx = update_df(dfx, df_cid)
+        # Rename cids to their pseudo names
+        dfa["cid"] = dfa["cid"].astype(str).map(dict(zip(cids, pseudo_cids)))
+
+        # Create benchmark data for each cid
+        n_bench = len(dfb)
+        dfb = pd.concat([dfb] * len(cids), ignore_index=True)
+        dfb["cid"] = np.repeat(pseudo_cids, n_bench)
+
+        # Combine contract and benchmark returns
+        dfx = (
+            pd.concat([dfa, dfb], ignore_index=True)
+            .drop_duplicates(subset=["real_date", "xcat", "cid"], keep="last")
+            .sort_values(by=["cid", "xcat", "real_date"])
+            .reset_index(drop=True)
+        )
 
         super().__init__(
             df=dfx,
@@ -551,11 +549,8 @@ class BetaEstimator(BasePanelLearner):
             & (self.hedged_returns["cid"].isin(cids))
         ]
         unhedged_df = self.df[
-            (self.df["xcat"].isin(self.xcats)) & (self.df["cid"].isin(cids_v_benchmark))
-        ]
-        benchmark_df = self.df[
-            (self.df["xcat"] == self.benchmark_xcat)
-            & (self.df["cid"] == f"{self.benchmark_cid}v{self.benchmark_cid}")
+            (self.df["xcat"].isin(self.xcats))
+            & (self.df["cid"].isin(cids_v_benchmark))
         ]
 
         cid_mapping = dict(zip(cids, cids_v_benchmark))
@@ -563,27 +558,17 @@ class BetaEstimator(BasePanelLearner):
         combined_df = concat_categorical(hedged_df, unhedged_df)
 
         # Create a pseudo-panel to match contract return cross-sections with a replicated
-        # benchmark return. This is multi-indexed by (new cid, real_date). The columns
-        # are the named hedged returns, with the final column being the benchmark category.
-        dfx = pd.DataFrame(columns=["real_date", "cid", "xcat", "value"])
-
-        for cid in cids_v_benchmark:
-            # Extract unhedged and hedged returns
-            dfa = reduce_df(
+        # benchmark return
+        dfx = (
+            reduce_df(
                 df=combined_df,
                 xcats=hedged_return_xcat + self.xcats,
-                cids=[cid],
+                cids=cids_v_benchmark,
             )
-            # Extract benchmark returns
-            dfb = reduce_df(
-                df=benchmark_df,
-                xcats=[self.benchmark_xcat],
-                cids=[self.benchmark_cid],
-            )
-            # Combine and rename cross-section
-            df_cid = concat_categorical(dfa, dfb)
-
-            dfx = update_df(dfx, df_cid)
+            .drop_duplicates(subset=["real_date", "xcat", "cid"], keep="last")
+            .sort_values(by=["cid", "xcat", "real_date"])
+            .reset_index(drop=True)
+        )
 
         # Create long format dataframes for each specified frequency
         Xy_long_freq = []
