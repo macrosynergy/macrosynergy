@@ -32,9 +32,6 @@ class HierarchicalRegression(BaseEstimator, RegressorMixin):
         Whether to constrain all coefficients to be positive. Default is False.
     fit_intercept : bool, default=True
         Whether to fit an intercept term. Default is True.
-    min_xs_samples : int, default=36
-        Minimum number of samples required in each group for the group to be considered
-        a contribution to the mean squared error component of the loss function.
     groups : Union[Dict, str], default=None
         Mapping of group names to list-likes of cross-sections. If "cluster", the
         groups are instead formed at fit time by hierarchical agglomerative clustering
@@ -136,7 +133,6 @@ class HierarchicalRegression(BaseEstimator, RegressorMixin):
         global_lambda=1,
         positive=False,
         fit_intercept=True,
-        min_xs_samples=36,
         groups=None,
         group_lambda=1,
         scale_group_lambda=False,
@@ -152,7 +148,6 @@ class HierarchicalRegression(BaseEstimator, RegressorMixin):
         self.global_lambda = global_lambda
         self.positive = positive
         self.fit_intercept = fit_intercept
-        self.min_xs_samples = min_xs_samples
         self.groups = groups
         self.group_lambda = group_lambda
         self.scale_group_lambda = scale_group_lambda
