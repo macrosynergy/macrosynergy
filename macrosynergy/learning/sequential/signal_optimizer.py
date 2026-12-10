@@ -2044,7 +2044,7 @@ if __name__ == "__main__":
         #n_iter=6,
         cv_summary="mean-std-ge",
         include_train_folds=True,
-        n_jobs_outer=-1,
+        #n_jobs_outer=-1,
         n_jobs_inner=1,
         normalize_fold_results=True,
         split_functions={
