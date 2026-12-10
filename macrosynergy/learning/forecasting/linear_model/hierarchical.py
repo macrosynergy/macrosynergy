@@ -22,11 +22,12 @@ class HierarchicalRegression(BaseEstimator, RegressorMixin):
         Regularization strength to pull local coefficients towards global coefficients.
         When groups is provided, local coefficients are instead pulled towards the
         coefficients of their group. When shrink_to_global is False and groups is
-        None, local slopes are pulled towards zero and local intercepts are not
-        penalized.
+        None, local slopes are pulled towards zero and local intercepts are only
+        penalized when shrink_intercept is True.
     global_lambda : float, default=1
         Regularization strength to pull global slopes towards zero. The global
-        intercept is not penalized. Has no effect when shrink_to_global is False.
+        intercept is only penalized when shrink_intercept is True. Has no effect
+        when shrink_to_global is False.
     positive : bool, default=False
         Whether to constrain all coefficients to be positive. Default is False.
     fit_intercept : bool, default=True
@@ -42,7 +43,8 @@ class HierarchicalRegression(BaseEstimator, RegressorMixin):
     group_lambda : float, default=1
         Regularization strength to pull group coefficients towards global coefficients.
         When shrink_to_global=False, group slopes are instead pulled towards zero
-        and group intercepts are not penalized. Has no effect when groups is None.
+        and group intercepts are only penalized when shrink_intercept is True. Has
+        no effect when groups is None.
     scale_group_lambda : bool, default=False
         Whether to divide group_lambda by the number of groups, so the group
         penalty is a mean rather than a sum over groups. Has no effect when groups
@@ -61,6 +63,9 @@ class HierarchicalRegression(BaseEstimator, RegressorMixin):
     cluster_on_relative_returns : bool, default=False
         Whether to cluster on returns relative to the cross-sectional mean of each
         date, rather than raw returns, when groups is "cluster". Default is False.
+    shrink_intercept : bool, default=False
+        Whether to shrink the intercepts at the top of the hierarchy towards zero. Has
+        no effect when fit_intercept is False. Default is False.
 
     Notes
     -----
@@ -95,7 +100,8 @@ class HierarchicalRegression(BaseEstimator, RegressorMixin):
             \lambda_{\text{group}} \sum_{g=1}^{G} ||\gamma_g - \beta||_{2}^{2} +
             \lambda_{\text{global}} ||\tilde{\beta}||_{2}^{2}
 
-    where :math:`\tilde{\beta}` is :math:`\beta` without its intercept.
+    where :math:`\tilde{\beta}` is :math:`\beta` without its intercept, or
+    :math:`\beta` itself when shrink_intercept is True.
 
     When scale_group_lambda is True, :math:`\lambda_{\text{group}}` is replaced by
     :math:`\lambda_{\text{group}} / G`.
@@ -107,8 +113,9 @@ class HierarchicalRegression(BaseEstimator, RegressorMixin):
     coefficients. Instead, the top level of the hierarchy, the local coefficients or
     the group coefficients when groups is provided, has its slopes shrunk towards 0.
 
-    Intercepts at the top of the hierarchy are never shrunk towards 0. This matches
-    sklearn's Ridge behaviour.
+    By default, intercepts at the top of the hierarchy are not shrunk towards 0.
+    This matches sklearn's Ridge behaviour. Setting shrink_intercept to True
+    shrinks them towards 0 as well.
 
     When groups="cluster", the training targets are pivoted to one time series
     per cross-section and the Pearson correlation :math:`\rho_{ij}` of each pair is
@@ -138,6 +145,7 @@ class HierarchicalRegression(BaseEstimator, RegressorMixin):
         linkage="average",
         min_overlap=36,
         cluster_on_relative_returns=False,
+        shrink_intercept=False,
     ):
         # Attributes
         self.local_lambda = local_lambda
@@ -153,6 +161,7 @@ class HierarchicalRegression(BaseEstimator, RegressorMixin):
         self.linkage = linkage
         self.min_overlap = min_overlap
         self.cluster_on_relative_returns = cluster_on_relative_returns
+        self.shrink_intercept = shrink_intercept
 
     def fit(self, X, y, sample_weight=None):
         """
@@ -209,7 +218,7 @@ class HierarchicalRegression(BaseEstimator, RegressorMixin):
 
         # shrinkage_[r, j] is the penalty strength on feature j of row r
         self.shrinkage_ = np.repeat(lambdas[:, None], self.n_features_, axis=1)
-        if self.fit_intercept:
+        if self.fit_intercept and not self.shrink_intercept:
             self.shrinkage_[parents < 0, 0] = 0  # don't shrink top level intercept
 
         coefs = self._calculate_map_coefs(

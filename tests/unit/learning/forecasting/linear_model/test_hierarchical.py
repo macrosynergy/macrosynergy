@@ -433,6 +433,29 @@ class TestHierarchicalRegression:
             assert intercept == pytest.approx(cid_means[cid], abs=1e-2)
             np.testing.assert_allclose(slopes, 0, atol=1e-2)
 
+    def test_shrink_intercept_matches_ridge_on_column_of_ones(self):
+        X, y = make_panel(cids=["AUD"])
+        local_lambda = 0.5
+
+        model = HierarchicalRegression(
+            local_lambda=local_lambda, shrink_to_global=False, shrink_intercept=True
+        ).fit(X, y)
+
+        # The intercept is penalised like the slope of a column of ones
+        X_ones = X.copy()
+        X_ones.insert(0, "intercept", 1)
+        ridge = Ridge(alpha=local_lambda * len(y), fit_intercept=False).fit(X_ones, y)
+        np.testing.assert_allclose(model.cid_coefs_["AUD"], ridge.coef_, atol=1e-5)
+
+    def test_shrink_intercept_pulls_global_intercept_to_zero(self, panel):
+        X, y = panel
+
+        model = HierarchicalRegression(global_lambda=1e3, shrink_intercept=True)
+        model.fit(X, y)
+
+        assert model.intercept_ == pytest.approx(0, abs=1e-4)
+        np.testing.assert_allclose(model.coef_, 0, atol=1e-3)
+
     def test_large_local_lambda_pools_cids_within_groups(self, panel):
         X, y = panel
 
@@ -468,13 +491,13 @@ class TestHierarchicalRegression:
             )
 
     def test_positive_constrains_slopes_but_not_intercepts(self, panel):
-            X, y = panel
+        X, y = panel
 
-            model = HierarchicalRegression(positive=True).fit(X, y)
+        model = HierarchicalRegression(positive=True).fit(X, y)
 
-            assert np.all(model.coef_ >= 0)
-            assert all(np.all(coefs[1:] >= 0) for coefs in model.cid_coefs_.values())
-            assert model.cid_coefs_["GBP"][0] < 0
+        assert np.all(model.coef_ >= 0)
+        assert all(np.all(coefs[1:] >= 0) for coefs in model.cid_coefs_.values())
+        assert model.cid_coefs_["GBP"][0] < 0
 
     def test_predict_uses_cid_coefficients(self, panel):
         X, y = panel
