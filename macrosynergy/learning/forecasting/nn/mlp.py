@@ -1157,7 +1157,7 @@ class MLPRegressor(BaseEstimator, RegressorMixin):
         optimizer.zero_grad()
 
         if use_vc:
-            preds, latents = model.forward_with_latents(X_i)
+            preds, latents = model.forward_with_latents(X_i, pre_activation=True)
         else:
             preds = model(X_i)
             latents = None
