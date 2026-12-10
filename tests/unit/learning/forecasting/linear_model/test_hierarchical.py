@@ -548,7 +548,6 @@ class TestHierarchicalRegression:
             ({"groups": "cluster", "n_clusters": 2.0}, TypeError),
             ({"groups": "cluster", "min_overlap": 36.0}, TypeError),
             ({"groups": "cluster", "n_clusters": 0}, ValueError),
-            ({"groups": "cluster", "linkage": "invalid"}, ValueError),
             ({"groups": "cluster", "min_overlap": 1}, ValueError),
             ({"groups": GROUPS, "scale_group_lambda": 1}, TypeError),
         ],

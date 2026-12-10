@@ -50,9 +50,6 @@ class HierarchicalRegression(BaseEstimator, RegressorMixin):
         Whether to fit global coefficients at the top of the hierarchy. Default is True.
     n_clusters : int, default=2
         Number of groups to form when groups is "cluster".
-    linkage : str, default="average"
-        Linkage method used to merge clusters when groups is "cluster". One of
-        "average", "complete" or "single". Default is "average".
     min_overlap : int, default=36
         Minimum number of dates two cross-sections must share for the correlation of
         their returns to be estimated when groups is "cluster". Pairs with less
@@ -138,7 +135,6 @@ class HierarchicalRegression(BaseEstimator, RegressorMixin):
         scale_group_lambda=False,
         shrink_to_global=True,
         n_clusters=2,
-        linkage="average",
         min_overlap=36,
         cluster_on_relative_returns=False,
         shrink_intercept=False,
@@ -153,7 +149,6 @@ class HierarchicalRegression(BaseEstimator, RegressorMixin):
         self.scale_group_lambda = scale_group_lambda
         self.shrink_to_global = shrink_to_global
         self.n_clusters = n_clusters
-        self.linkage = linkage
         self.min_overlap = min_overlap
         self.cluster_on_relative_returns = cluster_on_relative_returns
         self.shrink_intercept = shrink_intercept
@@ -430,11 +425,6 @@ class HierarchicalRegression(BaseEstimator, RegressorMixin):
         if self.n_clusters < 1:
             raise ValueError("n_clusters must be at least 1")
 
-        valid_linkages = ["average", "complete", "single"]
-        if self.linkage not in valid_linkages:
-            raise ValueError(
-                f"`linkage` must be one of {valid_linkages}, got {self.linkage!r}."
-            )
         if self.min_overlap < 2:
             raise ValueError(
                 f"`min_overlap` must be at least 2, got {self.min_overlap}."
@@ -458,7 +448,7 @@ class HierarchicalRegression(BaseEstimator, RegressorMixin):
             cids=self.cids_,
             n_clusters=n_clusters,
             min_overlap=self.min_overlap,
-            linkage=self.linkage,
+            linkage="average",
             relative_returns=self.cluster_on_relative_returns,
         )
 
