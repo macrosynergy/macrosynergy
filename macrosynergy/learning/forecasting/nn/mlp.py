@@ -1816,14 +1816,14 @@ if __name__ == "__main__":
     #         return out
 
     mlp = TimeWeightedWrapper(MLPRegressor(
-        n_latent = [64,32], 
+        n_latent = [8, 4,2], 
         fit_encoder_intercept = True,
         fit_head_intercept = True,
         encoder_activation = "tanh",
         head_activation="identity",
         dropout_p = 0.1,
         #signal_modifier=nn.Softmax(dim=1),
-        normalization = "layer",
+        normalization = None,
         #torch_model = BasicMLP(n_inputs=X.shape[1], n_latent=16, n_outputs=y.shape[1]),
         loss_func=nn.MSELoss(reduction="none"),
         optimizer = "AdamW",
@@ -1832,13 +1832,14 @@ if __name__ == "__main__":
         learning_rate = 3e-4, 
         weight_decay = 1e-4,
         reg_turnover = 1e-4,
-        reg_variance = 1,
-        reg_covariance = 100000000,
+        reg_variance = 100,
+        reg_covariance = 1000,
+        vcreg_all_layers = False,
         use_ts_sampler = True,
         aggregate_last=True,
         drop_last=False,
         epochs = 100,
-        patience = 10, 
+        patience = None, 
         min_delta = 1e-3,
         refit = False,
         train_splitter=RollingKFoldPanelSplit(n_splits=5),
@@ -1857,7 +1858,15 @@ if __name__ == "__main__":
     print(mlp.model.early_stopping_inference[(0,0)])
     print(mlp.model.predict(X))
 
-    print(mlp.model.models[0][0].encoder(torch.Tensor(X.to_numpy())).cov())
+    # Variance-covariance of the encoded representations
+    net = mlp.model.models[0]
+    net.eval()
+    with torch.no_grad():
+        _, latents = net.forward_with_latents(
+            torch.tensor(X.to_numpy(), dtype=torch.float32), pre_activation=False
+        )
+    for i, z in enumerate(latents):
+        print(f"Hidden layer {i} covariance:\n", z.T.cov())
 
     # so.calculate_predictions(
     #     name = "MLP",

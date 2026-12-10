@@ -192,7 +192,7 @@ class MultiLayerPerceptron(nn.Module, BaseEstimator):
             Tuple containing the final output tensor and a list of latent representations after each activation.
         """
         latents = []
-        act = self.activation_map[self.encoder_activation]
+        act = type(self.activation_map[self.encoder_activation]())
         h = x
         for module in self.encoder:
             if pre_activation and isinstance(module, act):
