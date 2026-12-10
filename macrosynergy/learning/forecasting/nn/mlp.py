@@ -1819,7 +1819,7 @@ if __name__ == "__main__":
         n_latent = [8, 4,2], 
         fit_encoder_intercept = True,
         fit_head_intercept = True,
-        encoder_activation = "tanh",
+        encoder_activation = "relu",
         head_activation="identity",
         dropout_p = 0.1,
         #signal_modifier=nn.Softmax(dim=1),

@@ -13,6 +13,7 @@ from sklearn.preprocessing import StandardScaler
 from macrosynergy.learning.forecasting.torch.models.mlps import MultiLayerPerceptron
 from macrosynergy.learning.forecasting.nn import MLPRegressor
 import macrosynergy.learning as msl
+from macrosynergy.management.simulate.simulate_quantamental_data import make_qdf
 
 # Set up invalid torch_models for testing
 class InvalidModelNoBase(nn.Module):
@@ -119,7 +120,38 @@ class TestMLPRegressor(unittest.TestCase):
         self.y_nan = self.y.copy()
         self.y_nan.iloc[0] = np.nan
 
-        # set up invalid torch_models for testing
+        self.VCRegData()
+
+    @classmethod
+    def VCRegData(self):
+        # Generate data for VCReg tests - this requires a dataset with more features
+        # than the other datasets used in the tests.
+        cids = ["USD"]
+        xcats = [f"Factor{i}" for i in range(16)] + ["XR", "XR2"]
+        df_cids = pd.DataFrame(
+            index=cids, columns=["earliest", "latest", "mean_add", "sd_mult"]
+        )
+        df_cids.loc["USD"] = ["2012-01-01", "2020-12-31", 0, 1]
+
+        df_xcats = pd.DataFrame(index=xcats, columns=["earliest", "latest", "mean_add", "sd_mult", "ar_coef", "back_coef"])
+        for xcat in xcats:
+            df_xcats.loc[xcat] = ["2012-01-01", "2020-12-31", 0, 1, 0, 0.3]
+
+        self.df_vcreg = make_qdf(df_cids, df_xcats, back_ar=0.75, seed=42)
+        self.xcats_vcreg = xcats
+        self.cids_vcreg = cids
+        so = msl.SignalOptimizer(
+            df = self.df_vcreg,
+            xcats = self.xcats_vcreg,
+            cids = self.cids_vcreg,
+            n_targets = 2,
+            freq = "M",
+            lag = 1,
+            xcat_aggs = ["last", "sum"]
+        )
+
+        self.X_vcreg = so.X
+        self.y_vcreg = so.y
 
     def test_types_init(self):
         """ n_latent """
@@ -1059,3 +1091,129 @@ class TestMLPRegressor(unittest.TestCase):
         after2 = {k: v.detach().clone() for k, v in torch_model.state_dict().items()}
         changed2 = any(not torch.equal(after[k], after2[k]) for k in after.keys())
         self.assertTrue(changed2)
+
+    @parameterized.expand([True, False])
+    def test_valid_variance(self, vcreg_all_layers):
+        """
+        Test that the variance regularization is applied correctly during training.
+        The average variance of features should be larger than without it.
+
+        Check this for a few different latent layer configurations, and under both settings where:
+        * only the final latent layer is regularized.
+        * all latent layers are regularized.
+        """
+        n_latents = [4, [8,4], [16,8,4]]
+        for n_latent in n_latents:
+            base_model = MLPRegressor(
+                n_latent = n_latent,
+                fit_encoder_intercept = True,
+                fit_head_intercept = True,
+                encoder_activation = "relu",
+                head_activation = "identity",
+                loss_func = nn.MSELoss(),
+                epochs = 10,
+                patience = None,
+            ).fit(self.X_vcreg, self.y_vcreg)
+
+            _, base_model_latents = base_model.models[0].forward_with_latents(torch.Tensor(self.X_vcreg.to_numpy()))
+
+            vcreg_model = MLPRegressor(
+                n_latent = n_latent,
+                fit_encoder_intercept = True,
+                fit_head_intercept = True,
+                encoder_activation = "relu",
+                head_activation = "identity",
+                loss_func = nn.MSELoss(),
+                epochs = 10,
+                patience = None,
+                reg_variance = 1,
+                vcreg_all_layers = vcreg_all_layers
+            ).fit(self.X_vcreg, self.y_vcreg)
+
+            _, vcreg_model_latents = vcreg_model.models[0].forward_with_latents(torch.Tensor(self.X_vcreg.to_numpy()))
+
+            if not vcreg_all_layers:
+                # Get last latent layers
+                base_model_latents = base_model_latents[-1]
+                vcreg_model_latents = vcreg_model_latents[-1]
+
+                # Compute covariance matrix 
+                base_cov = base_model_latents.T.cov()
+                vcreg_cov = vcreg_model_latents.T.cov()
+
+                # Compare variances
+                base_var = base_cov.diagonal().mean().item()
+                vcreg_var = vcreg_cov.diagonal().mean().item()
+
+                self.assertGreater(vcreg_var, base_var)
+            else:
+                for i in range(len(base_model_latents)):
+                    base_cov = base_model_latents[i].T.cov()
+                    vcreg_cov = vcreg_model_latents[i].T.cov()
+
+                    base_var = base_cov.diagonal().mean().item()
+                    vcreg_var = vcreg_cov.diagonal().mean().item()
+                    self.assertGreater(vcreg_var, base_var)
+
+    @parameterized.expand([True, False])
+    def test_valid_vcreg_covariance(self, vcreg_all_layers):
+        """
+        Test that the covariance regularization is applied correctly during training.
+        With covariance regularization, the averaged squared covariances should be smaller in magnitude. 
+
+        Check this for a few different latent layer configurations, and under both settings where:
+        * only the final latent layer is regularized.
+        * all latent layers are regularized.
+        """
+        n_latents = [4, [8,4], [16,8,4]]
+        for n_latent in n_latents:
+            base_model = MLPRegressor(
+                n_latent = n_latent,
+                fit_encoder_intercept = True,
+                fit_head_intercept = True,
+                encoder_activation = "relu",
+                head_activation = "identity",
+                loss_func = nn.MSELoss(),
+                epochs = 10,
+                patience = None,
+            ).fit(self.X_vcreg, self.y_vcreg)
+
+            _, base_model_latents = base_model.models[0].forward_with_latents(torch.Tensor(self.X_vcreg.to_numpy()))
+
+            vcreg_model = MLPRegressor(
+                n_latent = n_latent,
+                fit_encoder_intercept = True,
+                fit_head_intercept = True,
+                encoder_activation = "relu",
+                head_activation = "identity",
+                loss_func = nn.MSELoss(),
+                epochs = 10,
+                patience = None,
+                reg_covariance = 1,
+                vcreg_all_layers = vcreg_all_layers
+            ).fit(self.X_vcreg, self.y_vcreg)
+
+            _, vcreg_model_latents = vcreg_model.models[0].forward_with_latents(torch.Tensor(self.X_vcreg.to_numpy()))
+
+            if not vcreg_all_layers:
+                # Get last latent layers
+                base_model_latents = base_model_latents[-1]
+                vcreg_model_latents = vcreg_model_latents[-1]
+
+                # Compute covariance matrix 
+                base_cov = base_model_latents.T.cov()
+                vcreg_cov = vcreg_model_latents.T.cov()
+
+                # Compare covariances
+                base_covs = base_cov[~torch.eye(base_cov.size(0), dtype=bool)]
+                vcreg_covs = vcreg_cov[~torch.eye(vcreg_cov.size(0), dtype=bool)]
+
+                self.assertLess(vcreg_covs.pow(2).mean().item(), base_covs.pow(2).mean().item())
+            else:
+                for i in range(len(base_model_latents)):
+                    base_cov = base_model_latents[i].T.cov()
+                    vcreg_cov = vcreg_model_latents[i].T.cov()
+
+                    base_covs = base_cov[~torch.eye(base_cov.size(0), dtype=bool)]
+                    vcreg_covs = vcreg_cov[~torch.eye(vcreg_cov.size(0), dtype=bool)]
+                    self.assertLess(vcreg_covs.pow(2).mean().item(), base_covs.pow(2).mean().item())
