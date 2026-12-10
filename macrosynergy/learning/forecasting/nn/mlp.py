@@ -1589,6 +1589,22 @@ class MLPRegressor(BaseEstimator, RegressorMixin):
             raise TypeError("reg_turnover must be a real number.")
         if reg_turnover < 0:
             raise ValueError("reg_turnover must be non-negative.")
+
+        # reg_variance
+        if not isinstance(reg_variance, numbers.Real):
+            raise TypeError("reg_variance must be a real number.")
+        if reg_variance < 0:
+            raise ValueError("reg_variance must be non-negative.")
+
+        # reg_covariance
+        if not isinstance(reg_covariance, numbers.Real):
+            raise TypeError("reg_covariance must be a real number.")
+        if reg_covariance < 0:
+            raise ValueError("reg_covariance must be non-negative.")
+
+        # vcreg_all_layers
+        if not isinstance(vcreg_all_layers, bool):
+            raise TypeError("vcreg_all_layers must be a boolean.")
         
         # use_ts_sampler
         if not isinstance(use_ts_sampler, bool):

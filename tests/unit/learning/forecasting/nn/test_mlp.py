@@ -1092,6 +1092,77 @@ class TestMLPRegressor(unittest.TestCase):
         changed2 = any(not torch.equal(after[k], after2[k]) for k in after.keys())
         self.assertTrue(changed2)
 
+    def test_types_vcreg(self):
+        """
+        Test the correct checks are in place for vcreg-related parameters.
+        """
+        # reg_variance
+        with self.assertRaises(TypeError):
+            vcreg_model = MLPRegressor(
+                n_latent = 32,
+                fit_encoder_intercept = True,
+                fit_head_intercept = True,
+                encoder_activation = "relu",
+                head_activation = "identity",
+                loss_func = nn.MSELoss(),
+                epochs = 10,
+                patience = None,
+                reg_variance = "sdf",
+            )
+        with self.assertRaises(ValueError):
+            vcreg_model = MLPRegressor(
+                n_latent = 32,
+                fit_encoder_intercept = True,
+                fit_head_intercept = True,
+                encoder_activation = "relu",
+                head_activation = "identity",
+                loss_func = nn.MSELoss(),
+                epochs = 10,
+                patience = None,
+                reg_variance = -1,
+            )
+        # reg_covariance
+        with self.assertRaises(TypeError):
+            vcreg_model = MLPRegressor(
+                n_latent = 32,
+                fit_encoder_intercept = True,
+                fit_head_intercept = True,
+                encoder_activation = "relu",
+                head_activation = "identity",
+                loss_func = nn.MSELoss(),
+                epochs = 10,
+                patience = None,
+                reg_covariance = "sdf",
+            )
+        with self.assertRaises(ValueError):
+            vcreg_model = MLPRegressor(
+                n_latent = 32,
+                fit_encoder_intercept = True,
+                fit_head_intercept = True,
+                encoder_activation = "relu",
+                head_activation = "identity",
+                loss_func = nn.MSELoss(),
+                epochs = 10,
+                patience = None,
+                reg_covariance = -1,
+            )
+
+        # vcreg_all_layers
+        with self.assertRaises(TypeError):
+            vcreg_model = MLPRegressor(
+                n_latent = 32,
+                fit_encoder_intercept = True,
+                fit_head_intercept = True,
+                encoder_activation = "relu",
+                head_activation = "identity",
+                loss_func = nn.MSELoss(),
+                epochs = 10,
+                patience = None,
+                reg_variance = 1,
+                reg_covariance = 1,
+                vcreg_all_layers = "sdf"
+            )
+
     @parameterized.expand([True, False])
     def test_valid_variance(self, vcreg_all_layers):
         """
