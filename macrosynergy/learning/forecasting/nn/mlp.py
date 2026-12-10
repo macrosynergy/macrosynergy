@@ -8,7 +8,7 @@ from sklearn.base import BaseEstimator, RegressorMixin, clone
 from sklearn.preprocessing import StandardScaler
 from sklearn.model_selection import BaseCrossValidator
 
-from typing import Optional
+from typing import List, Optional
 import inspect
 
 from macrosynergy.learning.forecasting.torch.samplers.timeseries_sampler import TimeSeriesSampler
@@ -94,13 +94,12 @@ class MLPRegressor(BaseEstimator, RegressorMixin):
     reg_turnover : float, optional
         L2 regularization strength for the turnover in model outputs. Default is 0.
     reg_variance : float, optional
-        Variance regularization for encoder outputs. Default is 0.
+        Variance regularization in VCReg regularization. Default is 0.
     reg_covariance : float, optional
-        Covariance regularization for encoder outputs. Default is 0.
-    vc_std_target : float, optional
-        Standard deviation target for variance-covariance regularization. Default is 1.
-    vc_eps : float, optional
-        Small epsilon added to the variance-covariance regularization to avoid numerical issues. Default is 1e-4.
+        Covariance regularization in VCReg regularization. Default is 0.
+    vcreg_all_layers : bool, optional
+        Whether to apply VCReg regularization to all layers of the network. If False,
+        it is only applied to the last hidden layer. Default is False.
     use_ts_sampler : bool, optional
         Whether to use a time-series aware batch sampler during training.
         Default is True.
@@ -281,8 +280,7 @@ class MLPRegressor(BaseEstimator, RegressorMixin):
         reg_turnover = 0,
         reg_variance = 0.0,
         reg_covariance = 0.0,
-        vc_std_target = 1,
-        vc_eps = 1e-4,
+        vcreg_all_layers = False,
         use_ts_sampler = True, # TODO: turn this into an optional sampler object
         aggregate_last = True,
         drop_last = False,
@@ -320,8 +318,7 @@ class MLPRegressor(BaseEstimator, RegressorMixin):
             reg_turnover = reg_turnover,
             reg_variance = reg_variance,
             reg_covariance = reg_covariance,
-            vc_std_target = vc_std_target,
-            vc_eps = vc_eps,
+            vcreg_all_layers = vcreg_all_layers,
             use_ts_sampler = use_ts_sampler,
             aggregate_last = aggregate_last,
             drop_last = drop_last,
@@ -358,8 +355,7 @@ class MLPRegressor(BaseEstimator, RegressorMixin):
         self.reg_turnover = reg_turnover
         self.reg_variance = reg_variance
         self.reg_covariance = reg_covariance
-        self.vc_std_target = vc_std_target
-        self.vc_eps = vc_eps
+        self.vcreg_all_layers = vcreg_all_layers
         self.use_ts_sampler = use_ts_sampler
         self.aggregate_last = aggregate_last
         self.drop_last = drop_last
@@ -558,6 +554,9 @@ class MLPRegressor(BaseEstimator, RegressorMixin):
                         scheduler = scheduler,
                         loss_func = self.loss_func,
                         reg_turnover = self.reg_turnover, 
+                        reg_variance = self.reg_variance,
+                        reg_covariance = self.reg_covariance,
+                        vcreg_all_layers = self.vcreg_all_layers,
                         patience = self.patience, 
                         min_delta = self.min_delta,
                         verbose = self.verbose,
@@ -621,6 +620,9 @@ class MLPRegressor(BaseEstimator, RegressorMixin):
                             scheduler = scheduler,
                             loss_func = self.loss_func,
                             reg_turnover = self.reg_turnover,
+                            reg_variance=self.reg_variance,
+                            reg_covariance=self.reg_covariance,
+                            vcreg_all_layers=self.vcreg_all_layers,
                             patience = self.patience,
                             min_delta = self.min_delta,
                             verbose = self.verbose,
@@ -704,6 +706,9 @@ class MLPRegressor(BaseEstimator, RegressorMixin):
                             scheduler = scheduler,
                             loss_func = self.loss_func,
                             reg_turnover = self.reg_turnover, 
+                            reg_variance = self.reg_variance,
+                            reg_covariance = self.reg_covariance,
+                            vcreg_all_layers = self.vcreg_all_layers,
                             patience = None, 
                             min_delta = 0.0, # Due to no patience
                             verbose = self.verbose,
@@ -1051,6 +1056,9 @@ class MLPRegressor(BaseEstimator, RegressorMixin):
         scheduler,
         loss_func,
         reg_turnover,
+        reg_variance,
+        reg_covariance,
+        vcreg_all_layers,
         patience,
         min_delta,
         verbose,
@@ -1085,7 +1093,10 @@ class MLPRegressor(BaseEstimator, RegressorMixin):
                     optimizer = optimizer,
                     scheduler = scheduler,
                     loss_func = loss_func,
-                    reg_turnover = reg_turnover
+                    reg_turnover = reg_turnover,
+                    reg_variance = reg_variance,
+                    reg_covariance = reg_covariance,
+                    vcreg_all_layers = vcreg_all_layers
                 )  
             
             if patience is not None:
@@ -1136,16 +1147,16 @@ class MLPRegressor(BaseEstimator, RegressorMixin):
         optimizer,
         scheduler,
         loss_func,
-        reg_turnover
+        reg_turnover,
+        reg_variance,
+        reg_covariance,
+        vcreg_all_layers
     ):
-        use_vc = self.reg_variance > 0 or self.reg_covariance > 0
+        use_vc = reg_variance > 0 or reg_covariance > 0
 
         optimizer.zero_grad()
-        if use_vc:
-            latent = model.encoder(X_i)
-            preds = model.head(latent)
-        else:
-            preds = model(X_i)
+        
+        preds = model(X_i)
         
         loss = self._compute_loss(
             loss_func=loss_func,
@@ -1160,8 +1171,14 @@ class MLPRegressor(BaseEstimator, RegressorMixin):
             loss = loss + reg_turnover * pweight_l2
 
         if use_vc:
-            variance_loss, covariance_loss = self._vc_penalties(latent)
-            loss = loss + self.reg_variance * variance_loss + self.reg_covariance * covariance_loss
+            vcreg_contribution = self._vc_contribution(
+                X = X_i,
+                model = model,
+                reg_variance = reg_variance,
+                reg_covariance = reg_covariance,
+                vcreg_all_layers = vcreg_all_layers
+            )
+            loss = loss + vcreg_contribution
 
         loss.backward()
         optimizer.step()
@@ -1300,36 +1317,53 @@ class MLPRegressor(BaseEstimator, RegressorMixin):
         
         return diagnostics
 
-    def _vc_penalties(self, z):
-        if z.ndim != 2:
-            raise ValueError(
-                "VCReg expects (batch_size, latent_features)."
-            )
+    def _vc_contribution(
+        self,
+        X,
+        model,
+        reg_variance,
+        reg_covariance,
+        vcreg_all_layers
+    ):
+        latents = model.hidden_layers(X)
 
-        # Sample covariance needs at least two observations.
-        if z.shape[0] < 2:
-            zero = z.sum() * 0.0
-            return zero, zero
-
-        z = z.float()
-        centered = z - z.mean(dim=0, keepdim=True)
-        cov = centered.T @ centered / (z.shape[0] - 1)
-
-        std = torch.sqrt(cov.diagonal() + self.vc_eps)
-        variance_loss = torch.relu(
-            self.vc_std_target - std
-        ).mean()
-
-        width = z.shape[1]
-        if width > 1:
-            mask = ~torch.eye(
-                width, dtype=torch.bool, device=z.device
-            )
-            covariance_loss = cov[mask].square().mean()
+        if vcreg_all_layers:
+            var_terms, cov_terms = self._vc_calculation(
+                    latents,
+                )
         else:
-            covariance_loss = z.sum() * 0.0
+            var_terms, cov_terms = self._vc_calculation(
+                [latents[-1]],
+            )
 
-        return variance_loss, covariance_loss
+        
+        return reg_variance * torch.stack(var_terms).mean() + reg_covariance * torch.stack(cov_terms).mean()
+
+    def _vc_calculation(
+        self,
+        z : List[torch.Tensor]
+    ):
+        var_terms = []
+        cov_terms = []
+        for i in range(len(z)):
+            zi = z[i].float()
+            if zi.shape[0] < 2:
+                var_terms.append(zi.sum() * 0.0)
+                cov_terms.append(zi.sum() * 0.0)
+                continue
+
+            centered = zi - zi.mean(dim=0, keepdim=True)
+            cov_i = centered.T @ centered / (zi.shape[0] - 1)
+            std = torch.sqrt(cov_i.diagonal() + 1e-4)
+            var_terms.append(torch.relu(1 - std).mean())
+            width = zi.shape[1]
+            if width > 1:
+                mask = ~torch.eye(width, dtype=torch.bool, device=zi.device)
+                cov_terms.append(cov_i[mask].square().mean())
+            else:
+                cov_terms.append(zi.sum() * 0.0)
+
+        return var_terms, cov_terms
     
     def _check_predict_params(
         self,
@@ -1370,8 +1404,7 @@ class MLPRegressor(BaseEstimator, RegressorMixin):
         reg_turnover,
         reg_variance,
         reg_covariance,
-        vc_std_target,
-        vc_eps,
+        vcreg_all_layers,
         use_ts_sampler,
         aggregate_last,
         drop_last,

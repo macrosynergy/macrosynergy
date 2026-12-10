@@ -174,6 +174,29 @@ class MultiLayerPerceptron(nn.Module, BaseEstimator):
 
         return output
 
+    def hidden_layers(self, x):
+        """
+        Forward pass through the network, returning latent representations.
+
+        Parameters
+        ----------
+        x : torch.Tensor
+            Input tensor of shape (batch_size, n_inputs).
+
+        Returns
+        -------
+        List[torch.Tensor]
+            List of latent representations after each activation.
+        """
+        latents = []
+        h = x
+        for module in self.encoder:
+            h = module(h)
+            if isinstance(module, self.activation_map[self.encoder_activation]):
+                latents.append(h)
+
+        return latents
+
     def _build_encoder(self, n_inputs, n_latent, encoder_activation, fit_encoder_intercept, dropout_p, normalization):
         # Identify encoder activation
         activation_func = self.activation_map[encoder_activation]
