@@ -1155,8 +1155,12 @@ class MLPRegressor(BaseEstimator, RegressorMixin):
         use_vc = reg_variance > 0 or reg_covariance > 0
 
         optimizer.zero_grad()
-        
-        preds = model(X_i)
+
+        if use_vc:
+            preds, latents = model.forward_with_latents(X_i)
+        else:
+            preds = model(X_i)
+            latents = None
         
         loss = self._compute_loss(
             loss_func=loss_func,
@@ -1172,8 +1176,7 @@ class MLPRegressor(BaseEstimator, RegressorMixin):
 
         if use_vc:
             vcreg_contribution = self._vc_contribution(
-                X = X_i,
-                model = model,
+                latents = latents,
                 reg_variance = reg_variance,
                 reg_covariance = reg_covariance,
                 vcreg_all_layers = vcreg_all_layers
@@ -1319,13 +1322,11 @@ class MLPRegressor(BaseEstimator, RegressorMixin):
 
     def _vc_contribution(
         self,
-        X,
-        model,
+        latents,
         reg_variance,
         reg_covariance,
         vcreg_all_layers
     ):
-        latents = model.hidden_layers(X)
 
         if vcreg_all_layers:
             var_terms, cov_terms = self._vc_calculation(
