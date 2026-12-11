@@ -10,9 +10,9 @@ if sys.version_info[:2] < (3, 7):
     raise RuntimeError("Python version >= 3.8 required.")
 
 MAJOR = 1
-MINOR = 8
-MICRO = 6
-ISRELEASED = False
+MINOR = 9
+MICRO = 1
+ISRELEASED = True
 VERSION = "%d.%d.%d" % (MAJOR, MINOR, MICRO)
 
 if sys.version_info < (3, 8):
