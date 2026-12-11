@@ -1288,3 +1288,33 @@ class TestMLPRegressor(unittest.TestCase):
                     base_covs = base_cov[~torch.eye(base_cov.size(0), dtype=bool)]
                     vcreg_covs = vcreg_cov[~torch.eye(vcreg_cov.size(0), dtype=bool)]
                     self.assertLess(vcreg_covs.pow(2).mean().item(), base_covs.pow(2).mean().item())
+
+    def test_valid_min_delta(self):
+        """
+        Test that early stopping is correctly influenced by the min_delta parameter.
+        With the same random seed, run four models:
+        1. min_delta = 0
+        2. min_delta = 0.001
+        3. min_delta = 0.01
+        4. min_delta = 0.1
+
+        Check that the stopping is earlier for larger values of min_delta.
+        """
+        min_deltas = [0, 0.001, 0.01, 0.1]
+        stopping_epochs = []
+        for min_delta in min_deltas:
+            model = MLPRegressor(
+                n_latent = 4,
+                fit_encoder_intercept = True,
+                fit_head_intercept = True,
+                encoder_activation = "relu",
+                head_activation = "identity",
+                loss_func = nn.MSELoss(),
+                epochs = 50,
+                patience = 5,
+                min_delta = min_delta
+            ).fit(self.X_vcreg, self.y_vcreg)
+            stopping_epochs.append(model.early_stopping_dynamics[(0,0)]['selected_epoch'])
+            print(stopping_epochs)
+        for i in range(1, len(stopping_epochs)):
+            self.assertLessEqual(stopping_epochs[i], stopping_epochs[i-1])
