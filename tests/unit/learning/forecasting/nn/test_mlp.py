@@ -1289,6 +1289,36 @@ class TestMLPRegressor(unittest.TestCase):
                     vcreg_covs = vcreg_cov[~torch.eye(vcreg_cov.size(0), dtype=bool)]
                     self.assertLess(vcreg_covs.pow(2).mean().item(), base_covs.pow(2).mean().item())
 
+    def test_types_min_delta(self):
+        """
+        Test that min_delta parameter raises appropriate errors for invalid types.
+        """
+        with self.assertRaises(TypeError):
+            MLPRegressor(
+                n_latent = 4,
+                fit_encoder_intercept = True,
+                fit_head_intercept = True,
+                encoder_activation = "relu",
+                head_activation = "identity",
+                loss_func = nn.MSELoss(),
+                epochs = 10,
+                patience = 5,
+                min_delta = "invalid_type"
+            ).fit(self.X_vcreg, self.y_vcreg)
+
+        with self.assertRaises(ValueError):
+            MLPRegressor(
+                n_latent = 4,
+                fit_encoder_intercept = True,
+                fit_head_intercept = True,
+                encoder_activation = "relu",
+                head_activation = "identity",
+                loss_func = nn.MSELoss(),
+                epochs = 10,
+                patience = 5,
+                min_delta = -0.1
+            ).fit(self.X_vcreg, self.y_vcreg)
+
     def test_valid_min_delta(self):
         """
         Test that early stopping is correctly influenced by the min_delta parameter.
@@ -1318,3 +1348,5 @@ class TestMLPRegressor(unittest.TestCase):
             print(stopping_epochs)
         for i in range(1, len(stopping_epochs)):
             self.assertLessEqual(stopping_epochs[i], stopping_epochs[i-1])
+
+    
