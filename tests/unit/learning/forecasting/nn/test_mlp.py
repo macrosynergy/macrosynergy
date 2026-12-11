@@ -1534,3 +1534,179 @@ class TestMLPRegressor(unittest.TestCase):
         expected_decay = 0.5 ** ((len(squared_errors)-1-np.arange(len(squared_errors))) / 36)
         rho = spearmanr(squared_errors.sum(axis=1), expected_decay)[0]
         self.assertLess(rho, -0.5)
+
+    def test_valid_sample_weights_sharpe(self):
+        """
+        Test that the model correctly handles valid sample weights when computing the Sharpe ratio.
+
+        """
+        # First test that sample weights of one are the same as not providing sample weights at all
+        model_unweighted = MLPRegressor(
+            n_latent = 4,
+            fit_encoder_intercept = True,
+            fit_head_intercept = True,
+            encoder_activation = "relu",
+            head_activation = "tanh",
+            loss_func = msl.NegSharpeRatio(),
+            epochs = 10,
+            patience = 5,
+            min_delta = 0.001
+        ).fit(self.X, self.y)
+        model_unweighted_preds = model_unweighted.predict(self.X)
+        self.assertIsNotNone(model_unweighted)
+
+        sample_weights = np.ones(self.X.shape[0])
+        model_weight1 = MLPRegressor(
+            n_latent = 4,
+            fit_encoder_intercept = True,
+            fit_head_intercept = True,
+            encoder_activation = "relu",
+            head_activation = "tanh",
+            loss_func = msl.NegSharpeRatio(),
+            epochs = 10,
+            patience = 5,
+            min_delta = 0.001
+        ).fit(self.X, self.y, sample_weight=sample_weights)
+        model_weight1_preds = model_weight1.predict(self.X)
+        self.assertIsNotNone(model_weight1)
+
+        self.assertTrue(np.allclose(model_unweighted_preds, model_weight1_preds, atol=1e-6))
+
+        # Test that two random sets of sample weights produce different predictions
+        sample_weights_random1 = np.random.rand(self.X.shape[0])
+        sample_weights_random2 = np.random.rand(self.X.shape[0])
+        model_random1 = MLPRegressor(
+            n_latent = 4,
+            fit_encoder_intercept = True,
+            fit_head_intercept = True,
+            encoder_activation = "relu",
+            head_activation = "tanh",
+            loss_func = msl.NegSharpeRatio(),
+            epochs = 10,
+            patience = 5,
+            min_delta = 0.001
+        ).fit(self.X, self.y, sample_weight=sample_weights_random1)
+        model_random1_preds = model_random1.predict(self.X)
+        self.assertIsNotNone(model_random1)
+
+        model_random2 = MLPRegressor(
+            n_latent = 4,
+            fit_encoder_intercept = True,
+            fit_head_intercept = True,
+            encoder_activation = "relu",
+            head_activation = "tanh",
+            loss_func = msl.NegSharpeRatio(),
+            epochs = 10,
+            patience = 5,
+            min_delta = 0.001
+        ).fit(self.X, self.y, sample_weight=sample_weights_random2)
+        model_random2_preds = model_random2.predict(self.X)
+        self.assertIsNotNone(model_random2)
+
+        self.assertFalse(np.allclose(model_random1_preds, model_random2_preds, atol=1e-6))
+
+        # Test that using uniform sample weights produces the same predictions as unweighted
+        sample_weights_uniform = np.ones(self.X.shape[0]) * 10
+        model_weight2 = MLPRegressor(
+            n_latent = 4,
+            fit_encoder_intercept = True,
+            fit_head_intercept = True,
+            encoder_activation = "relu",
+            head_activation = "tanh",
+            loss_func = msl.NegSharpeRatio(),
+            epochs = 10,
+            patience = 5,
+            min_delta = 0.001
+        ).fit(self.X, self.y, sample_weight=sample_weights_uniform)
+        model_weight2_preds = model_weight2.predict(self.X)
+        self.assertIsNotNone(model_weight2)
+
+        self.assertTrue(np.allclose(model_unweighted_preds, model_weight2_preds, atol=1e-6))
+
+        # Test that if the first half has higher weight, the sharpe for the first half is
+        # higher than for the second half
+        sample_weights_first_half = np.ones(self.X.shape[0])
+        sample_weights_first_half[:self.X.shape[0] // 2] = 10
+        model_first_half = MLPRegressor(
+            n_latent = 4,
+            fit_encoder_intercept = True,
+            fit_head_intercept = True,
+            encoder_activation = "relu",
+            head_activation = "tanh",
+            loss_func = msl.NegSharpeRatio(),
+            epochs = 30,
+            patience = None,
+            min_delta = 0.001,
+            learning_rate = 1e-2,
+        ).fit(self.X_sample_weight, self.y_sample_weight, sample_weight=sample_weights_first_half)
+        model_first_half_preds = model_first_half.predict(self.X_sample_weight)
+        self.assertIsNotNone(model_first_half)
+
+        model_first_half_returns = (model_first_half_preds * self.y_sample_weight).sum(axis=1)
+    
+        sharpe_first_half = np.mean(model_first_half_returns[:self.X_sample_weight.shape[0] // 2]) / np.std(model_first_half_returns[:self.X_sample_weight.shape[0] // 2])
+        sharpe_second_half = np.mean(model_first_half_returns[self.X_sample_weight.shape[0] // 2:]) / np.std(model_first_half_returns[self.X_sample_weight.shape[0] // 2:])
+        self.assertGreater(sharpe_first_half, sharpe_second_half)
+
+        # Test that if the second half has higher weight, the sharpe for the second half is higher than for the first half
+        sample_weights_second_half = np.ones(self.X.shape[0])
+        sample_weights_second_half[self.X.shape[0] // 2:] = 10
+        model_second_half = MLPRegressor(
+            n_latent = 4,
+            fit_encoder_intercept = True,
+            fit_head_intercept = True,
+            encoder_activation = "relu",
+            head_activation = "tanh",
+            loss_func = msl.NegSharpeRatio(),
+            epochs = 30,
+            patience = None,
+            min_delta = 0.001,
+            learning_rate = 1e-2,
+        ).fit(self.X_sample_weight, self.y_sample_weight, sample_weight=sample_weights_second_half)
+        model_second_half_preds = model_second_half.predict(self.X_sample_weight)
+        self.assertIsNotNone(model_second_half)
+
+        model_second_half_returns = (model_second_half_preds * self.y_sample_weight).sum(axis=1)
+
+        sharpe_first_half = np.mean(model_second_half_returns[:self.X_sample_weight.shape[0] // 2]) / np.std(model_second_half_returns[:self.X_sample_weight.shape[0] // 2])
+        sharpe_second_half = np.mean(model_second_half_returns[self.X_sample_weight.shape[0] // 2:]) / np.std(model_second_half_returns[self.X_sample_weight.shape[0] // 2:])
+        self.assertGreater(sharpe_second_half, sharpe_first_half)
+
+        # Check that time weighting with TimeWeightedWrapper results in 
+        # higher Sharpe ratio for the second half of the data than the first
+        model_time_weighted = msl.TimeWeightedWrapper(
+            MLPRegressor(
+                n_latent = 4,
+                fit_encoder_intercept = True,
+                fit_head_intercept = True,
+                encoder_activation = "relu",
+                head_activation = "tanh",
+                loss_func = msl.NegSharpeRatio(),
+                epochs = 30,
+                patience = None,
+                min_delta = 0.001,
+                learning_rate = 1e-2,
+            ),
+            half_life = 36
+        ).fit(self.X_sample_weight, self.y_sample_weight)
+        model_time_weighted_preds = model_time_weighted.predict(self.X_sample_weight)
+        self.assertIsNotNone(model_time_weighted)
+
+        model_time_weighted_returns = (model_time_weighted_preds * self.y_sample_weight).sum(axis=1)
+
+        sharpe_first_half = np.mean(model_time_weighted_returns[:self.X_sample_weight.shape[0] // 2]) / np.std(model_time_weighted_returns[:self.X_sample_weight.shape[0] // 2])
+        sharpe_second_half = np.mean(model_time_weighted_returns[self.X_sample_weight.shape[0] // 2:]) / np.std(model_time_weighted_returns[self.X_sample_weight.shape[0] // 2:])
+        self.assertGreater(sharpe_second_half, sharpe_first_half)
+
+        # Rank correlation between signals and returns at each time step should roughly
+        # follow the time weighting applied
+        correlations = []
+        for t in range(self.X_sample_weight.shape[0]):
+            corr = spearmanr(model_time_weighted_preds.iloc[t], self.y_sample_weight.iloc[t])[0]
+            correlations.append(corr)
+        correlations = np.array(correlations)
+        self.assertTrue(np.all(np.isfinite(correlations)))
+
+        expected_decay = 0.5 ** ((len(correlations)-1-np.arange(len(correlations))) / 36)
+        rho = spearmanr(correlations, expected_decay)[0]
+        self.assertGreater(rho, 0.5)
