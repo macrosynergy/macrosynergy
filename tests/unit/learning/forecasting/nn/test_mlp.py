@@ -13,6 +13,9 @@ from sklearn.preprocessing import StandardScaler
 from macrosynergy.learning.forecasting.torch.models.mlps import MultiLayerPerceptron
 from macrosynergy.learning.forecasting.nn import MLPRegressor
 import macrosynergy.learning as msl
+from macrosynergy.management.simulate.simulate_quantamental_data import make_qdf
+
+from scipy.stats import spearmanr
 
 # Set up invalid torch_models for testing
 class InvalidModelNoBase(nn.Module):
@@ -119,7 +122,61 @@ class TestMLPRegressor(unittest.TestCase):
         self.y_nan = self.y.copy()
         self.y_nan.iloc[0] = np.nan
 
-        # set up invalid torch_models for testing
+        self.VCRegData()
+        self.SampleWeightData()
+
+    @classmethod
+    def VCRegData(self):
+        # Generate data for VCReg tests - this requires a dataset with more features
+        # than the other datasets used in the tests.
+        cids = ["USD"]
+        xcats = [f"Factor{i}" for i in range(16)] + ["XR", "XR2"]
+        df_cids = pd.DataFrame(
+            index=cids, columns=["earliest", "latest", "mean_add", "sd_mult"]
+        )
+        df_cids.loc["USD"] = ["2012-01-01", "2020-12-31", 0, 1]
+
+        df_xcats = pd.DataFrame(index=xcats, columns=["earliest", "latest", "mean_add", "sd_mult", "ar_coef", "back_coef"])
+        for xcat in xcats:
+            df_xcats.loc[xcat] = ["2012-01-01", "2020-12-31", 0, 1, 0, 0.3]
+
+        self.df_vcreg = make_qdf(df_cids, df_xcats, back_ar=0.75, seed=42)
+        self.xcats_vcreg = xcats
+        self.cids_vcreg = cids
+        so = msl.SignalOptimizer(
+            df = self.df_vcreg,
+            xcats = self.xcats_vcreg,
+            cids = self.cids_vcreg,
+            n_targets = 2,
+            freq = "M",
+            lag = 1,
+            xcat_aggs = ["last", "sum"]
+        )
+
+        self.X_vcreg = so.X
+        self.y_vcreg = so.y
+
+    @classmethod
+    def SampleWeightData(self):
+        """
+        Generate sample weight data for testing, with the first half having a different
+        distribution than the second half.
+        """
+        rng = np.random.default_rng(0)
+        idx = self.X.index
+        n = len(idx)
+        h = n // 2
+        x = rng.normal(size=(n, 2)).astype(np.float32)
+        y = np.empty((n, 2), dtype=np.float32)
+        y[:h] = x[:h] @ np.array([[1, 0], [0, 1]], dtype=np.float32)    # regime A
+        y[h:] = x[h:] @ np.array([[-1, 0], [0, -1]], dtype=np.float32)  # regime B (opposite sign)
+        y += rng.normal(0, 0.1, size=y.shape).astype(np.float32)
+        X = pd.DataFrame(x, index=idx, columns=["F1", "F2"])
+        Y = pd.DataFrame(y, index=idx, columns=["XR", "XR2"])
+
+        self.X_sample_weight = X
+        self.y_sample_weight = Y
+        self.h_sample_weight = h
 
     def test_types_init(self):
         """ n_latent """
@@ -1059,3 +1116,597 @@ class TestMLPRegressor(unittest.TestCase):
         after2 = {k: v.detach().clone() for k, v in torch_model.state_dict().items()}
         changed2 = any(not torch.equal(after[k], after2[k]) for k in after.keys())
         self.assertTrue(changed2)
+
+    def test_types_vcreg(self):
+        """
+        Test the correct checks are in place for vcreg-related parameters.
+        """
+        # reg_variance
+        with self.assertRaises(TypeError):
+            vcreg_model = MLPRegressor(
+                n_latent = 32,
+                fit_encoder_intercept = True,
+                fit_head_intercept = True,
+                encoder_activation = "relu",
+                head_activation = "identity",
+                loss_func = nn.MSELoss(),
+                epochs = 10,
+                patience = None,
+                reg_variance = "sdf",
+            )
+        with self.assertRaises(ValueError):
+            vcreg_model = MLPRegressor(
+                n_latent = 32,
+                fit_encoder_intercept = True,
+                fit_head_intercept = True,
+                encoder_activation = "relu",
+                head_activation = "identity",
+                loss_func = nn.MSELoss(),
+                epochs = 10,
+                patience = None,
+                reg_variance = -1,
+            )
+        # reg_covariance
+        with self.assertRaises(TypeError):
+            vcreg_model = MLPRegressor(
+                n_latent = 32,
+                fit_encoder_intercept = True,
+                fit_head_intercept = True,
+                encoder_activation = "relu",
+                head_activation = "identity",
+                loss_func = nn.MSELoss(),
+                epochs = 10,
+                patience = None,
+                reg_covariance = "sdf",
+            )
+        with self.assertRaises(ValueError):
+            vcreg_model = MLPRegressor(
+                n_latent = 32,
+                fit_encoder_intercept = True,
+                fit_head_intercept = True,
+                encoder_activation = "relu",
+                head_activation = "identity",
+                loss_func = nn.MSELoss(),
+                epochs = 10,
+                patience = None,
+                reg_covariance = -1,
+            )
+
+        # vcreg_all_layers
+        with self.assertRaises(TypeError):
+            vcreg_model = MLPRegressor(
+                n_latent = 32,
+                fit_encoder_intercept = True,
+                fit_head_intercept = True,
+                encoder_activation = "relu",
+                head_activation = "identity",
+                loss_func = nn.MSELoss(),
+                epochs = 10,
+                patience = None,
+                reg_variance = 1,
+                reg_covariance = 1,
+                vcreg_all_layers = "sdf"
+            )
+
+    @parameterized.expand([True, False])
+    def test_valid_variance(self, vcreg_all_layers):
+        """
+        Test that the variance regularization is applied correctly during training.
+        The average variance of features should be larger than without it.
+
+        Check this for a few different latent layer configurations, and under both settings where:
+        * only the final latent layer is regularized.
+        * all latent layers are regularized.
+        """
+        n_latents = [4, [8,4], [16,8,4]]
+        for n_latent in n_latents:
+            base_model = MLPRegressor(
+                n_latent = n_latent,
+                fit_encoder_intercept = True,
+                fit_head_intercept = True,
+                encoder_activation = "relu",
+                head_activation = "identity",
+                loss_func = nn.MSELoss(),
+                epochs = 10,
+                patience = None,
+            ).fit(self.X_vcreg, self.y_vcreg)
+
+            _, base_model_latents = base_model.models[0].forward_with_latents(torch.Tensor(self.X_vcreg.to_numpy()))
+
+            vcreg_model = MLPRegressor(
+                n_latent = n_latent,
+                fit_encoder_intercept = True,
+                fit_head_intercept = True,
+                encoder_activation = "relu",
+                head_activation = "identity",
+                loss_func = nn.MSELoss(),
+                epochs = 10,
+                patience = None,
+                reg_variance = 1,
+                vcreg_all_layers = vcreg_all_layers
+            ).fit(self.X_vcreg, self.y_vcreg)
+
+            _, vcreg_model_latents = vcreg_model.models[0].forward_with_latents(torch.Tensor(self.X_vcreg.to_numpy()))
+
+            if not vcreg_all_layers:
+                # Get last latent layers
+                base_model_latents = base_model_latents[-1]
+                vcreg_model_latents = vcreg_model_latents[-1]
+
+                # Compute covariance matrix 
+                base_cov = base_model_latents.T.cov()
+                vcreg_cov = vcreg_model_latents.T.cov()
+
+                # Compare variances
+                base_var = base_cov.diagonal().mean().item()
+                vcreg_var = vcreg_cov.diagonal().mean().item()
+
+                self.assertGreater(vcreg_var, base_var)
+            else:
+                for i in range(len(base_model_latents)):
+                    base_cov = base_model_latents[i].T.cov()
+                    vcreg_cov = vcreg_model_latents[i].T.cov()
+
+                    base_var = base_cov.diagonal().mean().item()
+                    vcreg_var = vcreg_cov.diagonal().mean().item()
+                    self.assertGreater(vcreg_var, base_var)
+
+    @parameterized.expand([True, False])
+    def test_valid_vcreg_covariance(self, vcreg_all_layers):
+        """
+        Test that the covariance regularization is applied correctly during training.
+        With covariance regularization, the averaged squared covariances should be smaller in magnitude. 
+
+        Check this for a few different latent layer configurations, and under both settings where:
+        * only the final latent layer is regularized.
+        * all latent layers are regularized.
+        """
+        n_latents = [4, [8,4], [16,8,4]]
+        for n_latent in n_latents:
+            base_model = MLPRegressor(
+                n_latent = n_latent,
+                fit_encoder_intercept = True,
+                fit_head_intercept = True,
+                encoder_activation = "relu",
+                head_activation = "identity",
+                loss_func = nn.MSELoss(),
+                epochs = 10,
+                patience = None,
+            ).fit(self.X_vcreg, self.y_vcreg)
+
+            _, base_model_latents = base_model.models[0].forward_with_latents(torch.Tensor(self.X_vcreg.to_numpy()))
+
+            vcreg_model = MLPRegressor(
+                n_latent = n_latent,
+                fit_encoder_intercept = True,
+                fit_head_intercept = True,
+                encoder_activation = "relu",
+                head_activation = "identity",
+                loss_func = nn.MSELoss(),
+                epochs = 10,
+                patience = None,
+                reg_covariance = 1,
+                vcreg_all_layers = vcreg_all_layers
+            ).fit(self.X_vcreg, self.y_vcreg)
+
+            _, vcreg_model_latents = vcreg_model.models[0].forward_with_latents(torch.Tensor(self.X_vcreg.to_numpy()))
+
+            if not vcreg_all_layers:
+                # Get last latent layers
+                base_model_latents = base_model_latents[-1]
+                vcreg_model_latents = vcreg_model_latents[-1]
+
+                # Compute covariance matrix 
+                base_cov = base_model_latents.T.cov()
+                vcreg_cov = vcreg_model_latents.T.cov()
+
+                # Compare covariances
+                base_covs = base_cov[~torch.eye(base_cov.size(0), dtype=bool)]
+                vcreg_covs = vcreg_cov[~torch.eye(vcreg_cov.size(0), dtype=bool)]
+
+                self.assertLess(vcreg_covs.pow(2).mean().item(), base_covs.pow(2).mean().item())
+            else:
+                for i in range(len(base_model_latents)):
+                    base_cov = base_model_latents[i].T.cov()
+                    vcreg_cov = vcreg_model_latents[i].T.cov()
+
+                    base_covs = base_cov[~torch.eye(base_cov.size(0), dtype=bool)]
+                    vcreg_covs = vcreg_cov[~torch.eye(vcreg_cov.size(0), dtype=bool)]
+                    self.assertLess(vcreg_covs.pow(2).mean().item(), base_covs.pow(2).mean().item())
+
+    def test_types_min_delta(self):
+        """
+        Test that min_delta parameter raises appropriate errors for invalid types.
+        """
+        with self.assertRaises(TypeError):
+            MLPRegressor(
+                n_latent = 4,
+                fit_encoder_intercept = True,
+                fit_head_intercept = True,
+                encoder_activation = "relu",
+                head_activation = "identity",
+                loss_func = nn.MSELoss(),
+                epochs = 10,
+                patience = 5,
+                min_delta = "invalid_type"
+            ).fit(self.X_vcreg, self.y_vcreg)
+
+        with self.assertRaises(ValueError):
+            MLPRegressor(
+                n_latent = 4,
+                fit_encoder_intercept = True,
+                fit_head_intercept = True,
+                encoder_activation = "relu",
+                head_activation = "identity",
+                loss_func = nn.MSELoss(),
+                epochs = 10,
+                patience = 5,
+                min_delta = -0.1
+            ).fit(self.X_vcreg, self.y_vcreg)
+
+    def test_valid_min_delta(self):
+        """
+        Test that early stopping is correctly influenced by the min_delta parameter.
+        With the same random seed, run four models:
+        1. min_delta = 0
+        2. min_delta = 0.001
+        3. min_delta = 0.01
+        4. min_delta = 0.1
+
+        Check that the stopping is earlier for larger values of min_delta.
+        """
+        min_deltas = [0, 0.001, 0.01, 0.1]
+        stopping_epochs = []
+        for min_delta in min_deltas:
+            model = MLPRegressor(
+                n_latent = 4,
+                fit_encoder_intercept = True,
+                fit_head_intercept = True,
+                encoder_activation = "relu",
+                head_activation = "identity",
+                loss_func = nn.MSELoss(),
+                epochs = 50,
+                patience = 5,
+                min_delta = min_delta
+            ).fit(self.X_vcreg, self.y_vcreg)
+            stopping_epochs.append(model.early_stopping_dynamics[(0,0)]['selected_epoch'])
+            print(stopping_epochs)
+        for i in range(1, len(stopping_epochs)):
+            self.assertLessEqual(stopping_epochs[i], stopping_epochs[i-1])
+
+    def test_valid_sample_weights(self):
+        """
+        Test that the model correctly handles sample weights.
+        """
+        # First test that sample weights of one are the same as not providing sample weights at all
+        model_unweighted = MLPRegressor(
+            n_latent = 4,
+            fit_encoder_intercept = True,
+            fit_head_intercept = True,
+            encoder_activation = "relu",
+            head_activation = "identity",
+            loss_func = nn.MSELoss(),
+            epochs = 10,
+            patience = 5,
+            min_delta = 0.001
+        ).fit(self.X, self.y)
+        model_unweighted_preds = model_unweighted.predict(self.X)
+        self.assertIsNotNone(model_unweighted)
+
+        sample_weights = np.ones(self.X.shape[0])
+        model_weight1 = MLPRegressor(
+            n_latent = 4,
+            fit_encoder_intercept = True,
+            fit_head_intercept = True,
+            encoder_activation = "relu",
+            head_activation = "identity",
+            loss_func = nn.MSELoss(reduction='none'),
+            epochs = 10,
+            patience = 5,
+            min_delta = 0.001
+        ).fit(self.X, self.y, sample_weight=sample_weights)
+        model_weight1_preds = model_weight1.predict(self.X)
+        self.assertIsNotNone(model_weight1)
+
+        self.assertTrue(np.allclose(model_unweighted_preds, model_weight1_preds, atol=1e-6))
+
+        # Test that two random sets of sample weights produce different predictions
+        sample_weights_random1 = np.random.rand(self.X.shape[0])
+        sample_weights_random2 = np.random.rand(self.X.shape[0])
+        model_random1 = MLPRegressor(
+            n_latent = 4,
+            fit_encoder_intercept = True,
+            fit_head_intercept = True,
+            encoder_activation = "relu",
+            head_activation = "identity",
+            loss_func = nn.MSELoss(reduction='none'),
+            epochs = 10,
+            patience = 5,
+            min_delta = 0.001
+        ).fit(self.X, self.y, sample_weight=sample_weights_random1)
+        model_random1_preds = model_random1.predict(self.X)
+        self.assertIsNotNone(model_random1)
+
+        model_random2 = MLPRegressor(
+            n_latent = 4,
+            fit_encoder_intercept = True,
+            fit_head_intercept = True,
+            encoder_activation = "relu",
+            head_activation = "identity",
+            loss_func = nn.MSELoss(reduction='none'),
+            epochs = 10,
+            patience = 5,
+            min_delta = 0.001
+        ).fit(self.X, self.y, sample_weight=sample_weights_random2)
+        model_random2_preds = model_random2.predict(self.X)
+        self.assertIsNotNone(model_random2)
+
+        self.assertFalse(np.allclose(model_random1_preds, model_random2_preds, atol=1e-6))
+
+        # Test that using uniform sample weights produces the same predictions as unweighted
+        sample_weights_uniform = np.ones(self.X.shape[0]) * 10
+        model_weight2 = MLPRegressor(
+            n_latent = 4,
+            fit_encoder_intercept = True,
+            fit_head_intercept = True,
+            encoder_activation = "relu",
+            head_activation = "identity",
+            loss_func = nn.MSELoss(reduction='none'),
+            epochs = 10,
+            patience = 5,
+            min_delta = 0.001
+        ).fit(self.X, self.y, sample_weight=sample_weights_uniform)
+        model_weight2_preds = model_weight2.predict(self.X)
+        self.assertIsNotNone(model_weight2)
+
+        self.assertTrue(np.allclose(model_unweighted_preds, model_weight2_preds, atol=1e-6))
+
+        # Test that if the first half has higher weight, the MSE for the first half is lower than for the second half
+        sample_weights_first_half = np.ones(self.X.shape[0])
+        sample_weights_first_half[:self.X.shape[0] // 2] = 10
+        model_first_half = MLPRegressor(
+            n_latent = 4,
+            fit_encoder_intercept = True,
+            fit_head_intercept = True,
+            encoder_activation = "relu",
+            head_activation = "identity",
+            loss_func = nn.MSELoss(reduction='none'),
+            epochs = 30,
+            patience = None,
+            min_delta = 0.001,
+            learning_rate = 1e-2,
+        ).fit(self.X_sample_weight, self.y_sample_weight, sample_weight=sample_weights_first_half)
+        model_first_half_preds = model_first_half.predict(self.X_sample_weight)
+        self.assertIsNotNone(model_first_half)
+
+        mse_first_half = np.mean((model_first_half_preds[:self.X_sample_weight.shape[0] // 2] - self.y_sample_weight[:self.X_sample_weight.shape[0] // 2]) ** 2)
+        mse_second_half = np.mean((model_first_half_preds[self.X_sample_weight.shape[0] // 2:] - self.y_sample_weight[self.X_sample_weight.shape[0] // 2:]) ** 2)
+        self.assertLess(mse_first_half, mse_second_half)
+
+        # Test that if the second half has higher weight, the MSE for the second half is lower than for the first half
+        sample_weights_second_half = np.ones(self.X_sample_weight.shape[0])
+        sample_weights_second_half[self.X_sample_weight.shape[0] // 2:] = 10
+        model_second_half = MLPRegressor(
+            n_latent = 4,
+            fit_encoder_intercept = True,
+            fit_head_intercept = True,
+            encoder_activation = "relu",
+            head_activation = "identity",
+            loss_func = nn.MSELoss(reduction='none'),
+            epochs = 30,
+            patience = None,
+            min_delta = 0.001,
+            learning_rate = 1e-2,
+        ).fit(self.X_sample_weight, self.y_sample_weight, sample_weight=sample_weights_second_half)
+        model_second_half_preds = model_second_half.predict(self.X_sample_weight)
+        self.assertIsNotNone(model_second_half)
+
+        mse_first_half = np.mean((model_second_half_preds[:self.X_sample_weight.shape[0] // 2] - self.y_sample_weight[:self.X_sample_weight.shape[0] // 2]) ** 2)
+        mse_second_half = np.mean((model_second_half_preds[self.X_sample_weight.shape[0] // 2:] - self.y_sample_weight[self.X_sample_weight.shape[0] // 2:]) ** 2)
+        self.assertLess(mse_second_half, mse_first_half)
+
+        # Check that time weighting results with TimeWeightedWrapper results in the 
+        # second half MSE being lower than the first half MSE
+        model_tw_rmse = msl.TimeWeightedWrapper(
+            model = MLPRegressor(
+                n_latent = 4,
+                fit_encoder_intercept = True,
+                fit_head_intercept = True,
+                encoder_activation = "relu",
+                head_activation = "identity",
+                loss_func = nn.MSELoss(reduction='none'),
+                epochs = 30,
+                patience = None,
+                min_delta = 0.001,
+                learning_rate = 1e-2,
+            ),
+            half_life = 36
+        ).fit(self.X_sample_weight, self.y_sample_weight)
+        model_tw_rmse_preds = model_tw_rmse.predict(self.X_sample_weight)
+        self.assertIsNotNone(model_tw_rmse)
+
+        mse_first_half = np.mean((model_tw_rmse_preds[:self.X_sample_weight.shape[0] // 2] - self.y_sample_weight[:self.X_sample_weight.shape[0] // 2]) ** 2)
+        mse_second_half = np.mean((model_tw_rmse_preds[self.X_sample_weight.shape[0] // 2:] - self.y_sample_weight[self.X_sample_weight.shape[0] // 2:]) ** 2)
+        self.assertLess(mse_second_half, mse_first_half)
+
+        # Check that the squared errors roughly follow an exponential decay with the specified half life
+        squared_errors = (model_tw_rmse_preds - self.y_sample_weight) ** 2
+        expected_decay = 0.5 ** ((len(squared_errors)-1-np.arange(len(squared_errors))) / 36)
+        rho = spearmanr(squared_errors.sum(axis=1), expected_decay)[0]
+        self.assertLess(rho, -0.5)
+
+    def test_valid_sample_weights_sharpe(self):
+        """
+        Test that the model correctly handles valid sample weights when computing the Sharpe ratio.
+
+        """
+        # First test that sample weights of one are the same as not providing sample weights at all
+        model_unweighted = MLPRegressor(
+            n_latent = 4,
+            fit_encoder_intercept = True,
+            fit_head_intercept = True,
+            encoder_activation = "relu",
+            head_activation = "tanh",
+            loss_func = msl.NegSharpeRatio(),
+            epochs = 10,
+            patience = 5,
+            min_delta = 0.001
+        ).fit(self.X, self.y)
+        model_unweighted_preds = model_unweighted.predict(self.X)
+        self.assertIsNotNone(model_unweighted)
+
+        sample_weights = np.ones(self.X.shape[0])
+        model_weight1 = MLPRegressor(
+            n_latent = 4,
+            fit_encoder_intercept = True,
+            fit_head_intercept = True,
+            encoder_activation = "relu",
+            head_activation = "tanh",
+            loss_func = msl.NegSharpeRatio(),
+            epochs = 10,
+            patience = 5,
+            min_delta = 0.001
+        ).fit(self.X, self.y, sample_weight=sample_weights)
+        model_weight1_preds = model_weight1.predict(self.X)
+        self.assertIsNotNone(model_weight1)
+
+        self.assertTrue(np.allclose(model_unweighted_preds, model_weight1_preds, atol=1e-6))
+
+        # Test that two random sets of sample weights produce different predictions
+        sample_weights_random1 = np.random.rand(self.X.shape[0])
+        sample_weights_random2 = np.random.rand(self.X.shape[0])
+        model_random1 = MLPRegressor(
+            n_latent = 4,
+            fit_encoder_intercept = True,
+            fit_head_intercept = True,
+            encoder_activation = "relu",
+            head_activation = "tanh",
+            loss_func = msl.NegSharpeRatio(),
+            epochs = 10,
+            patience = 5,
+            min_delta = 0.001
+        ).fit(self.X, self.y, sample_weight=sample_weights_random1)
+        model_random1_preds = model_random1.predict(self.X)
+        self.assertIsNotNone(model_random1)
+
+        model_random2 = MLPRegressor(
+            n_latent = 4,
+            fit_encoder_intercept = True,
+            fit_head_intercept = True,
+            encoder_activation = "relu",
+            head_activation = "tanh",
+            loss_func = msl.NegSharpeRatio(),
+            epochs = 10,
+            patience = 5,
+            min_delta = 0.001
+        ).fit(self.X, self.y, sample_weight=sample_weights_random2)
+        model_random2_preds = model_random2.predict(self.X)
+        self.assertIsNotNone(model_random2)
+
+        self.assertFalse(np.allclose(model_random1_preds, model_random2_preds, atol=1e-6))
+
+        # Test that using uniform sample weights produces the same predictions as unweighted
+        sample_weights_uniform = np.ones(self.X.shape[0]) * 10
+        model_weight2 = MLPRegressor(
+            n_latent = 4,
+            fit_encoder_intercept = True,
+            fit_head_intercept = True,
+            encoder_activation = "relu",
+            head_activation = "tanh",
+            loss_func = msl.NegSharpeRatio(),
+            epochs = 10,
+            patience = 5,
+            min_delta = 0.001
+        ).fit(self.X, self.y, sample_weight=sample_weights_uniform)
+        model_weight2_preds = model_weight2.predict(self.X)
+        self.assertIsNotNone(model_weight2)
+
+        self.assertTrue(np.allclose(model_unweighted_preds, model_weight2_preds, atol=1e-6))
+
+        # Test that if the first half has higher weight, the sharpe for the first half is
+        # higher than for the second half
+        sample_weights_first_half = np.ones(self.X.shape[0])
+        sample_weights_first_half[:self.X.shape[0] // 2] = 10
+        model_first_half = MLPRegressor(
+            n_latent = 4,
+            fit_encoder_intercept = True,
+            fit_head_intercept = True,
+            encoder_activation = "relu",
+            head_activation = "tanh",
+            loss_func = msl.NegSharpeRatio(),
+            epochs = 30,
+            patience = None,
+            min_delta = 0.001,
+            learning_rate = 1e-2,
+        ).fit(self.X_sample_weight, self.y_sample_weight, sample_weight=sample_weights_first_half)
+        model_first_half_preds = model_first_half.predict(self.X_sample_weight)
+        self.assertIsNotNone(model_first_half)
+
+        model_first_half_returns = (model_first_half_preds * self.y_sample_weight).sum(axis=1)
+    
+        sharpe_first_half = np.mean(model_first_half_returns[:self.X_sample_weight.shape[0] // 2]) / np.std(model_first_half_returns[:self.X_sample_weight.shape[0] // 2])
+        sharpe_second_half = np.mean(model_first_half_returns[self.X_sample_weight.shape[0] // 2:]) / np.std(model_first_half_returns[self.X_sample_weight.shape[0] // 2:])
+        self.assertGreater(sharpe_first_half, sharpe_second_half)
+
+        # Test that if the second half has higher weight, the sharpe for the second half is higher than for the first half
+        sample_weights_second_half = np.ones(self.X.shape[0])
+        sample_weights_second_half[self.X.shape[0] // 2:] = 10
+        model_second_half = MLPRegressor(
+            n_latent = 4,
+            fit_encoder_intercept = True,
+            fit_head_intercept = True,
+            encoder_activation = "relu",
+            head_activation = "tanh",
+            loss_func = msl.NegSharpeRatio(),
+            epochs = 30,
+            patience = None,
+            min_delta = 0.001,
+            learning_rate = 1e-2,
+        ).fit(self.X_sample_weight, self.y_sample_weight, sample_weight=sample_weights_second_half)
+        model_second_half_preds = model_second_half.predict(self.X_sample_weight)
+        self.assertIsNotNone(model_second_half)
+
+        model_second_half_returns = (model_second_half_preds * self.y_sample_weight).sum(axis=1)
+
+        sharpe_first_half = np.mean(model_second_half_returns[:self.X_sample_weight.shape[0] // 2]) / np.std(model_second_half_returns[:self.X_sample_weight.shape[0] // 2])
+        sharpe_second_half = np.mean(model_second_half_returns[self.X_sample_weight.shape[0] // 2:]) / np.std(model_second_half_returns[self.X_sample_weight.shape[0] // 2:])
+        self.assertGreater(sharpe_second_half, sharpe_first_half)
+
+        # Check that time weighting with TimeWeightedWrapper results in 
+        # higher Sharpe ratio for the second half of the data than the first
+        model_time_weighted = msl.TimeWeightedWrapper(
+            MLPRegressor(
+                n_latent = 4,
+                fit_encoder_intercept = True,
+                fit_head_intercept = True,
+                encoder_activation = "relu",
+                head_activation = "tanh",
+                loss_func = msl.NegSharpeRatio(),
+                epochs = 30,
+                patience = None,
+                min_delta = 0.001,
+                learning_rate = 1e-2,
+            ),
+            half_life = 36
+        ).fit(self.X_sample_weight, self.y_sample_weight)
+        model_time_weighted_preds = model_time_weighted.predict(self.X_sample_weight)
+        self.assertIsNotNone(model_time_weighted)
+
+        model_time_weighted_returns = (model_time_weighted_preds * self.y_sample_weight).sum(axis=1)
+
+        sharpe_first_half = np.mean(model_time_weighted_returns[:self.X_sample_weight.shape[0] // 2]) / np.std(model_time_weighted_returns[:self.X_sample_weight.shape[0] // 2])
+        sharpe_second_half = np.mean(model_time_weighted_returns[self.X_sample_weight.shape[0] // 2:]) / np.std(model_time_weighted_returns[self.X_sample_weight.shape[0] // 2:])
+        self.assertGreater(sharpe_second_half, sharpe_first_half)
+
+        # Rank correlation between signals and returns at each time step should roughly
+        # follow the time weighting applied
+        correlations = []
+        for t in range(self.X_sample_weight.shape[0]):
+            corr = spearmanr(model_time_weighted_preds.iloc[t], self.y_sample_weight.iloc[t])[0]
+            correlations.append(corr)
+        correlations = np.array(correlations)
+        self.assertTrue(np.all(np.isfinite(correlations)))
+
+        expected_decay = 0.5 ** ((len(correlations)-1-np.arange(len(correlations))) / 36)
+        rho = spearmanr(correlations, expected_decay)[0]
+        self.assertGreater(rho, 0.5)

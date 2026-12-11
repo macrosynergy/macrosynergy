@@ -210,6 +210,9 @@ class SignalOptimizer(BasePanelLearner):
         search_type="grid",
         normalize_fold_results=False,
         cv_summary="mean",
+        model_combination = "selection",
+        averaging_temperature = "max-min",
+        averaging_min_weight = 0.0,
         multi_target_fill = "zero",
         include_train_folds=False,
         min_cids=4,
@@ -265,6 +268,13 @@ class SignalOptimizer(BasePanelLearner):
             Default is "mean". Options are "mean", "median", "mean-std", "mean/std",
             "mean-std-ge" or a callable function. If no hyperparameter tuning is required,
             this parameter can be disregarded.
+        model_combination : str, optional
+            Method to combine predictions from multiple models. Options are "selection" and "averaging". Default is "selection".
+        averaging_temperature : str or float, optional
+            Temperature parameter for averaging predictions when `model_combination` is "averaging". 
+            Options are "max-min" or a float value. Default is "max-min". # TODO: fix docs
+        averaging_min_weight : float, optional
+            Minimum weight to assign to each model when `model_combination` is "averaging". Default is 0.0.
         multi_target_fill : str, optional
             Method to use to fill in predictions for targets with poor availability in the
             case of multi-target models. Options are "zero" and "mean". Default is "zero".
@@ -368,6 +378,9 @@ class SignalOptimizer(BasePanelLearner):
             search_type=search_type,
             normalize_fold_results=normalize_fold_results,
             cv_summary=cv_summary,
+            model_combination=model_combination,
+            averaging_temperature=averaging_temperature,
+            averaging_min_weight=averaging_min_weight,
             include_train_folds=include_train_folds,
             split_functions=split_functions,
             store_additional_data=store_additional_data,
@@ -2000,6 +2013,8 @@ if __name__ == "__main__":
         n_targets=2,
     )
 
+    # Under this option, the best LR or RF should be selected
+    # But the final model is an average of the selected models
     so.calculate_predictions(
         name="LR",
         models={
@@ -2022,11 +2037,14 @@ if __name__ == "__main__":
             "ExpandingKFold": ExpandingKFoldPanelSplit(n_splits=5),
             "SecondSplit": ExpandingKFoldPanelSplit(n_splits=10),
         },
+        model_combination="averaging",
+        averaging_temperature=1.0,
+        averaging_min_weight=0.1,
         #search_type="prior",
         #n_iter=6,
         cv_summary="mean-std-ge",
         include_train_folds=True,
-        n_jobs_outer=-1,
+        #n_jobs_outer=-1,
         n_jobs_inner=1,
         normalize_fold_results=True,
         split_functions={
@@ -2037,7 +2055,8 @@ if __name__ == "__main__":
             "oob_score_",
             "feature_importances_"
         ],
-        start_date="2016-01-29"
+        start_date="2016-01-29",
+        n_jobs_outer = 1
     )
 
     so.models_heatmap("LR")
@@ -2056,31 +2075,31 @@ if __name__ == "__main__":
         blacklist=black,
     )
 
-    so.calculate_predictions(
-        name="RF",
-        models={
-            "RF": RandomForestRegressor(
-                n_estimators=100,
-                min_samples_leaf=5,
-                max_features="sqrt",
-                max_samples=0.1,
-            ),
-        },
-        hyperparameters={
-            "RF": {},
-        },
-        scorers={
-            "r2": make_scorer(r2_score),
-            "mae": make_scorer(mean_absolute_error, greater_is_better=False),
-        },
-        inner_splitters={
-            "ExpandingKFold": ExpandingKFoldPanelSplit(n_splits=2),
-            "SecondSplit": ExpandingKFoldPanelSplit(n_splits=3),
-        },
-        search_type="grid",
-        cv_summary="mean-std",
-        n_jobs_outer=-1,
-        n_jobs_inner=1,
-    )
+    # so.calculate_predictions(
+    #     name="RF",
+    #     models={
+    #         "RF": RandomForestRegressor(
+    #             n_estimators=100,
+    #             min_samples_leaf=5,
+    #             max_features="sqrt",
+    #             max_samples=0.1,
+    #         ),
+    #     },
+    #     hyperparameters={
+    #         "RF": {},
+    #     },
+    #     scorers={
+    #         "r2": make_scorer(r2_score),
+    #         "mae": make_scorer(mean_absolute_error, greater_is_better=False),
+    #     },
+    #     inner_splitters={
+    #         "ExpandingKFold": ExpandingKFoldPanelSplit(n_splits=2),
+    #         "SecondSplit": ExpandingKFoldPanelSplit(n_splits=3),
+    #     },
+    #     search_type="grid",
+    #     cv_summary="mean-std",
+    #     n_jobs_outer=-1,
+    #     n_jobs_inner=1,
+    # )
 
-    so.feature_importance_timeplot("RF")
+    # so.feature_importance_timeplot("RF")

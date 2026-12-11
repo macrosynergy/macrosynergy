@@ -174,6 +174,35 @@ class MultiLayerPerceptron(nn.Module, BaseEstimator):
 
         return output
 
+    def forward_with_latents(self, x, pre_activation = False):
+        """
+        Forward pass through the network, returning latent representations in addition
+        to the final output.
+
+        Parameters
+        ----------
+        x : torch.Tensor
+            Input tensor of shape (batch_size, n_inputs).
+        pre_activation : bool, optional
+            If True, return the latent representations before the activation function is applied.
+
+        Returns
+        -------
+        Tuple[torch.Tensor, List[torch.Tensor]]
+            Tuple containing the final output tensor and a list of latent representations after each activation.
+        """
+        latents = []
+        act = type(self.activation_map[self.encoder_activation]())
+        h = x
+        for module in self.encoder:
+            if pre_activation and isinstance(module, act):
+                latents.append(h)          # input to the activation
+            h = module(h)
+            if not pre_activation and isinstance(module, act):
+                latents.append(h)     
+
+        return self.head(h), latents
+
     def _build_encoder(self, n_inputs, n_latent, encoder_activation, fit_encoder_intercept, dropout_p, normalization):
         # Identify encoder activation
         activation_func = self.activation_map[encoder_activation]

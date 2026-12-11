@@ -8,7 +8,7 @@ from sklearn.base import BaseEstimator, RegressorMixin, clone
 from sklearn.preprocessing import StandardScaler
 from sklearn.model_selection import BaseCrossValidator
 
-from typing import Optional
+from typing import List, Optional
 import inspect
 
 from macrosynergy.learning.forecasting.torch.samplers.timeseries_sampler import TimeSeriesSampler
@@ -93,6 +93,13 @@ class MLPRegressor(BaseEstimator, RegressorMixin):
         Weight decay used by the optimizer. Default is 1e-4.
     reg_turnover : float, optional
         L2 regularization strength for the turnover in model outputs. Default is 0.
+    reg_variance : float, optional
+        Variance regularization in VCReg regularization. Default is 0.
+    reg_covariance : float, optional
+        Covariance regularization in VCReg regularization. Default is 0.
+    vcreg_all_layers : bool, optional
+        Whether to apply VCReg regularization to all layers of the network. If False,
+        it is only applied to the last hidden layer. Default is False.
     use_ts_sampler : bool, optional
         Whether to use a time-series aware batch sampler during training.
         Default is True.
@@ -109,6 +116,9 @@ class MLPRegressor(BaseEstimator, RegressorMixin):
     patience : int, optional
         Number of epochs to wait for improvement before early stopping. If None, 
         early stopping is disabled. Default is 1000.
+    min_delta : float, optional
+        Minimum change in the validation loss to qualify as an improvement for early stopping.
+        Default is 0.
     train_splitter : float or BaseCrossValidator, optional
         If a float, it is the fraction of samples used for training (remainder used for
         validation). If a BaseCrossValidator, it is used to split the data into training
@@ -268,11 +278,15 @@ class MLPRegressor(BaseEstimator, RegressorMixin):
         learning_rate = 3e-4,
         weight_decay = 1e-4,
         reg_turnover = 0,
+        reg_variance = 0.0,
+        reg_covariance = 0.0,
+        vcreg_all_layers = False,
         use_ts_sampler = True, # TODO: turn this into an optional sampler object
         aggregate_last = True,
         drop_last = False,
         epochs = 10000, # NOTE: when a scheduler is used, the epochs default is way too high unless the patience is high
         patience = 1000,
+        min_delta = 0.0,
         train_splitter = 0.7,
         x_scaler = StandardScaler(with_mean=False),
         y_scaler = StandardScaler(with_mean=False), 
@@ -302,11 +316,15 @@ class MLPRegressor(BaseEstimator, RegressorMixin):
             learning_rate = learning_rate,
             weight_decay = weight_decay,
             reg_turnover = reg_turnover,
+            reg_variance = reg_variance,
+            reg_covariance = reg_covariance,
+            vcreg_all_layers = vcreg_all_layers,
             use_ts_sampler = use_ts_sampler,
             aggregate_last = aggregate_last,
             drop_last = drop_last,
             epochs = epochs,
             patience = patience,
+            min_delta = min_delta,
             train_splitter = train_splitter,
             x_scaler = x_scaler,
             y_scaler = y_scaler,
@@ -335,12 +353,15 @@ class MLPRegressor(BaseEstimator, RegressorMixin):
         self.learning_rate = learning_rate
         self.weight_decay = weight_decay
         self.reg_turnover = reg_turnover
-
+        self.reg_variance = reg_variance
+        self.reg_covariance = reg_covariance
+        self.vcreg_all_layers = vcreg_all_layers
         self.use_ts_sampler = use_ts_sampler
         self.aggregate_last = aggregate_last
         self.drop_last = drop_last
         self.epochs = epochs
         self.patience = patience
+        self.min_delta = min_delta
         self.train_splitter = train_splitter
         self.x_scaler = x_scaler
         self.y_scaler = y_scaler
@@ -353,9 +374,12 @@ class MLPRegressor(BaseEstimator, RegressorMixin):
         self.optimizers = [self.optimizer] if not isinstance(self.optimizer, list) else self.optimizer
         self.random_states = [self.random_state] if not isinstance(self.random_state, list) else self.random_state
 
-    def fit(self, X, y):
+    def fit(self, X, y, sample_weight = None):
         # Fit checks 
-        self._check_fit_params(X, y)
+        sample_weight_strategy = self._check_fit_params(X, y, sample_weight) # Returns a string indicating how to deal with sample weights
+        self.sample_weight_strategy = sample_weight_strategy
+        sw = pd.Series(sample_weight / sample_weight.mean(), index=X.index) if sample_weight is not None else None
+
 
         # Copy data and initialize empty list of models to be trained, with diagnostic
         # dictionaries
@@ -370,7 +394,6 @@ class MLPRegressor(BaseEstimator, RegressorMixin):
         # Data checks
         # TODO: if torch_model is provided, check it has the right structure 
         # to be trained by this class by passing a batch through it
-        self._check_fit_params(X, y)
 
         # Filter assets with insufficient samples to have a head in the network
         target_counts = y.count()
@@ -388,9 +411,13 @@ class MLPRegressor(BaseEstimator, RegressorMixin):
                 x_scaler = self.x_scaler,
                 y_scaler = self.y_scaler,
             )
+            # Get relevant sample weights
+            sw_trains = [sw.to_numpy()] if sw is not None else None
+
             train_datasets, _ = self.make_tensor_datasets_(
                 X_trains_s = X_s,
                 y_trains_s = y_s,
+                sample_weights = sw_trains
             )
         else:
             # Then we are training multiple models on different train/validation splits.
@@ -402,12 +429,16 @@ class MLPRegressor(BaseEstimator, RegressorMixin):
             # Scale training and validation splits for each fold 
             X_trains_s, y_trains_s, X_valids_s, y_valids_s, x_scalers, y_scalers = self.scale_data_(X_trains, y_trains, self.x_scaler, self.y_scaler, X_valids, y_valids)
 
+            # Get relevant sample weights
+            sw_trains = [sw.loc[X_t.index].to_numpy() for X_t in X_trains] if sw is not None else None
+
             # Make tensor datasets for each fold 
             train_datasets, valid_datasets = self.make_tensor_datasets_(
                 X_trains_s = X_trains_s,
                 y_trains_s = y_trains_s,
                 X_valids_s = X_valids_s,
-                y_valids_s = y_valids_s
+                y_valids_s = y_valids_s,
+                sample_weights = sw_trains,
             )
             
         # Iterate through random states
@@ -523,7 +554,11 @@ class MLPRegressor(BaseEstimator, RegressorMixin):
                         scheduler = scheduler,
                         loss_func = self.loss_func,
                         reg_turnover = self.reg_turnover, 
+                        reg_variance = self.reg_variance,
+                        reg_covariance = self.reg_covariance,
+                        vcreg_all_layers = self.vcreg_all_layers,
                         patience = self.patience, 
+                        min_delta = self.min_delta,
                         verbose = self.verbose,
                     )
 
@@ -585,7 +620,11 @@ class MLPRegressor(BaseEstimator, RegressorMixin):
                             scheduler = scheduler,
                             loss_func = self.loss_func,
                             reg_turnover = self.reg_turnover,
+                            reg_variance=self.reg_variance,
+                            reg_covariance=self.reg_covariance,
+                            vcreg_all_layers=self.vcreg_all_layers,
                             patience = self.patience,
+                            min_delta = self.min_delta,
                             verbose = self.verbose,
                         )
 
@@ -615,12 +654,14 @@ class MLPRegressor(BaseEstimator, RegressorMixin):
                             x_scaler = self.x_scaler,
                             y_scaler = self.y_scaler,
                         )
-                        train_datasets, _ = self.make_tensor_datasets_(
+                        sw_trains = [sw.to_numpy()] if sw is not None else None
+                        refit_train_datasets, _ = self.make_tensor_datasets_(
                             X_trains_s = X_s,
-                            y_trains_s = y_s
+                            y_trains_s = y_s,
+                            sample_weights = sw_trains,
                         )
                         train_loader, _, _ = self.make_dataloaders_(
-                            train_dataset = train_datasets[0],
+                            train_dataset = refit_train_datasets[0],
                             batch_size = self.batch_size,
                             use_ts_sampler = self.use_ts_sampler,
                             aggregate_last = self.aggregate_last,
@@ -665,7 +706,11 @@ class MLPRegressor(BaseEstimator, RegressorMixin):
                             scheduler = scheduler,
                             loss_func = self.loss_func,
                             reg_turnover = self.reg_turnover, 
+                            reg_variance = self.reg_variance,
+                            reg_covariance = self.reg_covariance,
+                            vcreg_all_layers = self.vcreg_all_layers,
                             patience = None, 
+                            min_delta = 0.0, # Due to no patience
                             verbose = self.verbose,
                         )
 
@@ -872,15 +917,18 @@ class MLPRegressor(BaseEstimator, RegressorMixin):
         y_trains_s,
         X_valids_s = None,
         y_valids_s = None,
+        sample_weights = None,
     ):
         train_datasets = []
         valid_datasets = []
 
         for i in range(len(X_trains_s)):
-            train_dataset = torch.utils.data.TensorDataset(
-                torch.Tensor(X_trains_s[i]),
-                torch.Tensor(y_trains_s[i]),
-            )
+            train_tensors = [torch.Tensor(X_trains_s[i]), torch.Tensor(y_trains_s[i])]
+            if sample_weights is not None:
+                train_tensors.append(torch.Tensor(sample_weights[i]))
+
+            train_dataset = torch.utils.data.TensorDataset(*train_tensors)
+
             if X_valids_s is not None:
                 valid_dataset = torch.utils.data.TensorDataset(
                     torch.Tensor(X_valids_s[i]),
@@ -1008,7 +1056,11 @@ class MLPRegressor(BaseEstimator, RegressorMixin):
         scheduler,
         loss_func,
         reg_turnover,
+        reg_variance,
+        reg_covariance,
+        vcreg_all_layers,
         patience,
+        min_delta,
         verbose,
     ):
         best_state = None
@@ -1032,15 +1084,19 @@ class MLPRegressor(BaseEstimator, RegressorMixin):
         
         for epoch in range(epochs):
             model.train()
-            for X_i, y_i in train_loader:
+            for X_i, y_i, *sw_i in train_loader:
                 model = self._fit_one_batch(
                     model = model,
                     X_i = X_i,
                     y_i = y_i,
+                    sample_weight_i = sw_i[0] if sw_i else None,
                     optimizer = optimizer,
                     scheduler = scheduler,
                     loss_func = loss_func,
-                    reg_turnover = reg_turnover
+                    reg_turnover = reg_turnover,
+                    reg_variance = reg_variance,
+                    reg_covariance = reg_covariance,
+                    vcreg_all_layers = vcreg_all_layers
                 )  
             
             if patience is not None:
@@ -1052,7 +1108,7 @@ class MLPRegressor(BaseEstimator, RegressorMixin):
                 early_stopping_trace["improvement_path"].append(best_score - valid_loss)
 
                 best_score_new, best_state, counter = self.update_es_stats(
-                    model, train_loss, valid_loss, best_score, best_state, counter, patience
+                    model, train_loss, valid_loss, best_score, best_state, counter, patience, min_delta,
                 )
                 early_stopping_trace["patience_counter_path"].append(counter)
 
@@ -1087,20 +1143,45 @@ class MLPRegressor(BaseEstimator, RegressorMixin):
         model,
         X_i,
         y_i,
+        sample_weight_i,
         optimizer,
         scheduler,
         loss_func,
-        reg_turnover
+        reg_turnover,
+        reg_variance,
+        reg_covariance,
+        vcreg_all_layers
     ):
+        use_vc = reg_variance > 0 or reg_covariance > 0
+
         optimizer.zero_grad()
-        preds = model(X_i)
+
+        if use_vc:
+            preds, latents = model.forward_with_latents(X_i, pre_activation=True)
+        else:
+            preds = model(X_i)
+            latents = None
         
-        loss = loss_func(preds, y_i)
+        loss = self._compute_loss(
+            loss_func=loss_func,
+            preds = preds,
+            y = y_i,
+            sample_weight = sample_weight_i
+        )
 
         if reg_turnover > 0:
             pweight_changes = preds[1:] - preds[:-1]
             pweight_l2 = torch.mean(torch.sum(pweight_changes ** 2, dim=1))
             loss = loss + reg_turnover * pweight_l2
+
+        if use_vc:
+            vcreg_contribution = self._vc_contribution(
+                latents = latents,
+                reg_variance = reg_variance,
+                reg_covariance = reg_covariance,
+                vcreg_all_layers = vcreg_all_layers
+            )
+            loss = loss + vcreg_contribution
 
         loss.backward()
         optimizer.step()
@@ -1109,20 +1190,31 @@ class MLPRegressor(BaseEstimator, RegressorMixin):
             scheduler.step()
 
         return model
+
+    def _compute_loss(self, loss_func, preds, y, sample_weight = None):
+        if sample_weight is None:
+            loss = loss_func(preds, y)
+            return loss.mean() if self.sample_weight_strategy == "reduction_none" else loss
+        if self.sample_weight_strategy == "native":
+            return loss_func(preds, y, sample_weight)
+
+        loss = loss_func(preds, y)
+        sample_weights = sample_weight.view(-1, *([1] * (loss.dim() - 1)))
+        return (loss * sample_weights).mean()
     
     def _eval_loss(self, model, loader, loss_func):
         model.eval()
         total_loss = 0.0
         with torch.no_grad():
-            for X_i, y_i in loader:
+            for X_i, y_i, *_ in loader:
                 preds = model(X_i)
-                total_loss += loss_func(preds, y_i).item()
+                total_loss += loss_func(preds, y_i).mean().item() # Mean required for reduction = None losses
             avg_loss = total_loss / len(loader)
 
         return avg_loss    
     
-    def update_es_stats(self, model, train_loss, valid_loss, best_score, best_state, counter, patience):
-        if valid_loss < best_score:
+    def update_es_stats(self, model, train_loss, valid_loss, best_score, best_state, counter, patience, min_delta):
+        if valid_loss < best_score - min_delta:
             best_score = valid_loss
             best_state = deepcopy(model.state_dict())
             counter = 0
@@ -1139,7 +1231,7 @@ class MLPRegressor(BaseEstimator, RegressorMixin):
 
         # Forward pass
         preds = model(X_eval)
-        eval_loss = self.loss_func(preds, y_eval)
+        eval_loss = self.loss_func(preds, y_eval).mean() # Mean needed due to possible reduction = None setting in some losses
 
         eval_loss.backward(retain_graph = True)
 
@@ -1174,7 +1266,7 @@ class MLPRegressor(BaseEstimator, RegressorMixin):
 
         # Forward pass
         preds = model(X_eval)
-        eval_loss = self.loss_func(preds, y_eval)
+        eval_loss = self.loss_func(preds, y_eval).mean() # Mean needed due to possible reduction = None setting
 
         # Calculate derivatives
         eval_loss.backward()
@@ -1227,6 +1319,52 @@ class MLPRegressor(BaseEstimator, RegressorMixin):
         model.zero_grad()
         
         return diagnostics
+
+    def _vc_contribution(
+        self,
+        latents,
+        reg_variance,
+        reg_covariance,
+        vcreg_all_layers
+    ):
+
+        if vcreg_all_layers:
+            var_terms, cov_terms = self._vc_calculation(
+                    latents,
+                )
+        else:
+            var_terms, cov_terms = self._vc_calculation(
+                [latents[-1]],
+            )
+
+        
+        return reg_variance * torch.stack(var_terms).mean() + reg_covariance * torch.stack(cov_terms).mean()
+
+    def _vc_calculation(
+        self,
+        z : List[torch.Tensor]
+    ):
+        var_terms = []
+        cov_terms = []
+        for i in range(len(z)):
+            zi = z[i].float()
+            if zi.shape[0] < 2:
+                var_terms.append(zi.sum() * 0.0)
+                cov_terms.append(zi.sum() * 0.0)
+                continue
+
+            centered = zi - zi.mean(dim=0, keepdim=True)
+            cov_i = centered.T @ centered / (zi.shape[0] - 1)
+            std = torch.sqrt(cov_i.diagonal() + 1e-4)
+            var_terms.append(torch.relu(1 - std).mean())
+            width = zi.shape[1]
+            if width > 1:
+                mask = ~torch.eye(width, dtype=torch.bool, device=zi.device)
+                cov_terms.append(cov_i[mask].square().mean())
+            else:
+                cov_terms.append(zi.sum() * 0.0)
+
+        return var_terms, cov_terms
     
     def _check_predict_params(
         self,
@@ -1265,11 +1403,15 @@ class MLPRegressor(BaseEstimator, RegressorMixin):
         learning_rate,
         weight_decay,
         reg_turnover,
+        reg_variance,
+        reg_covariance,
+        vcreg_all_layers,
         use_ts_sampler,
         aggregate_last,
         drop_last,
         epochs,
         patience,
+        min_delta,
         train_splitter,
         x_scaler,
         y_scaler,
@@ -1447,6 +1589,22 @@ class MLPRegressor(BaseEstimator, RegressorMixin):
             raise TypeError("reg_turnover must be a real number.")
         if reg_turnover < 0:
             raise ValueError("reg_turnover must be non-negative.")
+
+        # reg_variance
+        if not isinstance(reg_variance, numbers.Real):
+            raise TypeError("reg_variance must be a real number.")
+        if reg_variance < 0:
+            raise ValueError("reg_variance must be non-negative.")
+
+        # reg_covariance
+        if not isinstance(reg_covariance, numbers.Real):
+            raise TypeError("reg_covariance must be a real number.")
+        if reg_covariance < 0:
+            raise ValueError("reg_covariance must be non-negative.")
+
+        # vcreg_all_layers
+        if not isinstance(vcreg_all_layers, bool):
+            raise TypeError("vcreg_all_layers must be a boolean.")
         
         # use_ts_sampler
         if not isinstance(use_ts_sampler, bool):
@@ -1474,6 +1632,12 @@ class MLPRegressor(BaseEstimator, RegressorMixin):
                 raise TypeError("patience must be an integer.")
             if patience < 1:
                 raise ValueError("patience must be at least 1.")
+
+        # min_delta
+        if not isinstance(min_delta, numbers.Real):
+            raise TypeError("min_delta must be a real number.")
+        if min_delta < 0:
+            raise ValueError("min_delta must be non-negative.")
         
         # train_splitter
         if not isinstance(train_splitter, (numbers.Real, BaseCrossValidator)):
@@ -1525,7 +1689,7 @@ class MLPRegressor(BaseEstimator, RegressorMixin):
         if min_samples < 1:
             raise ValueError("min_samples must be at least 1.")
         
-    def _check_fit_params(self, X, y):
+    def _check_fit_params(self, X, y, sample_weight):
         # X 
         if not isinstance(X, pd.DataFrame):
             raise TypeError("X must be a pandas DataFrame.")
@@ -1554,11 +1718,51 @@ class MLPRegressor(BaseEstimator, RegressorMixin):
         if not X.index.equals(y.index):
             raise ValueError("X and y must have the same multi-index.")
 
+        # sample_weight
+        if sample_weight is not None:
+            if not isinstance(sample_weight, np.ndarray):
+                raise TypeError("sample_weight must be a numpy array or None.")
+            if not all(isinstance(x, numbers.Real) for x in sample_weight):
+                raise TypeError("All elements in sample_weight must be real numbers.")
+            if not all(x > 0 for x in sample_weight):
+                raise ValueError("All elements in sample_weight must be positive.")
+            if sample_weight.ndim != 1:
+                raise ValueError("sample_weight must be a 1D array.")
+            if len(sample_weight) != len(X):
+                raise ValueError("Length of sample_weight must match number of samples in X.")
+            
+            # Check compatibility with loss function
+            # sample_weights can be used with an option in the forward method. If this is present, this method is prioritised.
+            # If not present, the loss constructor needs a "reduction" option which should be set to 'none'. 
+            sig_forward = inspect.signature(self.loss_func.forward)
+            sig_constructor = inspect.signature(self.loss_func.__init__)
+            if "sample_weight" not in sig_forward.parameters:
+                if "reduction" not in sig_constructor.parameters:
+                    raise ValueError(
+                        "Sample weights are not supported by the specified loss function. The loss function must either accept a `sample_weight` tensor in its forward method or have a `reduction` parameter in its constructor."
+                    )
+                else:
+                    if self.loss_func.reduction == "none":
+                        return "reduction_none"
+                    else:
+                        raise ValueError(
+                            "When the loss function does not accept a `sample_weight` tensor in its forward method but has a `reduction` parameter in its constructor, the `reduction` must be set to 'none' to support sample weights."
+                        )
+            else:
+                return "native" 
+        else:
+            if getattr(self.loss_func, "reduction", None) == "none":
+                raise ValueError(
+                    "Loss functions with reduction='none' are only supported when sample weights are provided."
+                )
+            return None
+
 if __name__ == "__main__":
     from macrosynergy.learning import (
         SignalOptimizer,
         NegSharpeRatio,
         RollingKFoldPanelSplit,
+        TimeWeightedWrapper
     )
     from macrosynergy.management.simulate import make_qdf
     import pandas as pd
@@ -1627,28 +1831,32 @@ if __name__ == "__main__":
     #         out = self.head(z)
     #         return out
 
-    mlp = MLPRegressor(
-        n_latent = [64,32], 
+    mlp = TimeWeightedWrapper(MLPRegressor(
+        n_latent = [8, 4,2], 
         fit_encoder_intercept = True,
         fit_head_intercept = True,
-        encoder_activation = "tanh",
+        encoder_activation = "relu",
         head_activation="identity",
         dropout_p = 0.1,
-        signal_modifier=nn.Softmax(dim=1),
-        normalization = "layer",
+        #signal_modifier=nn.Softmax(dim=1),
+        normalization = None,
         #torch_model = BasicMLP(n_inputs=X.shape[1], n_latent=16, n_outputs=y.shape[1]),
-        loss_func=NegSharpeRatio(),
+        loss_func=nn.MSELoss(reduction="none"),
         optimizer = "AdamW",
         scheduler = None, 
         batch_size = 16,
         learning_rate = 3e-4, 
         weight_decay = 1e-4,
         reg_turnover = 1e-4,
+        reg_variance = 100,
+        reg_covariance = 1000,
+        vcreg_all_layers = False,
         use_ts_sampler = True,
         aggregate_last=True,
         drop_last=False,
         epochs = 100,
-        patience = 10, 
+        patience = None, 
+        min_delta = 1e-3,
         refit = False,
         train_splitter=RollingKFoldPanelSplit(n_splits=5),
         x_scaler = None,
@@ -1657,14 +1865,24 @@ if __name__ == "__main__":
         ##train_pct = 0.7,
         #x_scaler = StandardScaler(with_mean=False),
         #y_scaler = StandardScaler(with_mean=False),
-        #verbose = False, 
+        verbose = True, 
         random_state = 42,
         inverse_transform_preds = False,
         min_samples = 36,
-    ).fit(X,y)
-    print(mlp.early_stopping_dynamics[(0,0)])
-    print(mlp.early_stopping_inference[(0,0)])
-    print(mlp.predict(X))
+    ), half_life = 36).fit(X,y)
+    print(mlp.model.early_stopping_dynamics[(0,0)])
+    print(mlp.model.early_stopping_inference[(0,0)])
+    print(mlp.model.predict(X))
+
+    # Variance-covariance of the encoded representations
+    net = mlp.model.models[0]
+    net.eval()
+    with torch.no_grad():
+        _, latents = net.forward_with_latents(
+            torch.tensor(X.to_numpy(), dtype=torch.float32), pre_activation=False
+        )
+    for i, z in enumerate(latents):
+        print(f"Hidden layer {i} covariance:\n", z.T.cov())
 
     # so.calculate_predictions(
     #     name = "MLP",
