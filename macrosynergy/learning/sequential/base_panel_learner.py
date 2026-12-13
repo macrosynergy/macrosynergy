@@ -745,6 +745,71 @@ class BasePanelLearner(ABC):
 
         return optim_name, optim_model, optim_score, optim_params, optim_additional_data
 
+    def _learn_model_weights(
+        self, ensemble_members, averaging_temperature, averaging_min_weight
+    ):
+        """
+        Learn the weights for model averaging based on the ensemble members' performance.
+
+        Parameters
+        ----------
+        ensemble_members : dict
+            Dictionary of ensemble members with their performance metrics.
+        averaging_temperature : float
+            Temperature parameter for softmax weighting.
+        averaging_min_weight : float
+            Minimum weight for any model in the ensemble.
+
+        Returns
+        -------
+        dict
+            Dictionary of model weights.
+        """
+        scores = np.array([member["score"] for member in ensemble_members.values()])
+
+        if averaging_temperature == "max-min":
+            spread = np.max(scores) - np.min(scores)
+        elif averaging_temperature == "std":
+            spread = np.std(scores)
+        elif averaging_temperature == "mad":
+            spread = np.median(np.abs(scores - np.median(scores)))
+        elif averaging_temperature == "iqr":
+            spread = np.percentile(scores, 75) - np.percentile(scores, 25)
+        else:
+            spread = float(averaging_temperature)
+
+        scaled_scores = scores / spread
+        scaled_scores = scaled_scores - np.max(scaled_scores) # exp could blowup so subtracting the max is computationally easier first + doesn't change the relative sizes of the scaled scores
+        weights = np.exp(scaled_scores)
+        weights = weights / weights.sum()
+
+        if isinstance(averaging_min_weight, str):
+            if averaging_min_weight == "mean":
+                averaging_min_weight = weights.mean()
+            elif averaging_min_weight == "median":
+                averaging_min_weight = np.median(weights)
+            elif averaging_min_weight == "lq":
+                averaging_min_weight = np.percentile(weights, 25)
+            elif averaging_min_weight == "uq":
+                averaging_min_weight = np.percentile(weights, 75)
+            elif averaging_min_weight == "lb":
+                averaging_min_weight = np.percentile(weights, 25) - 1.5 * (np.percentile(weights, 75) - np.percentile(weights, 25))
+            elif averaging_min_weight == "ub":
+                averaging_min_weight = np.percentile(weights, 75) + 1.5 * (np.percentile(weights, 75) - np.percentile(weights, 25))
+
+        if averaging_min_weight > 0:
+            adjusted_weights = np.where(weights < averaging_min_weight, 0.0, weights)
+            if adjusted_weights.sum() == 0:
+                adjusted_weights = weights
+            else:
+                adjusted_weights = adjusted_weights / adjusted_weights.sum()
+
+        else:
+            adjusted_weights = weights
+
+
+        return {model_name: weight for model_name, weight in zip(ensemble_members.keys(), adjusted_weights)}
+
     def _model_selection(
         self, cv_results, cv_summary, scorers, normalize_fold_results, return_index=True
     ):
