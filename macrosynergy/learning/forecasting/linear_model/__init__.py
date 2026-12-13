@@ -13,6 +13,7 @@ from .ls_regressors import (
 )
 
 from .global_local import GlobalLocalRegression
+from .hierarchical import HierarchicalRegression
 
 from .sur import LinearMultiTargetRegression
 
@@ -26,5 +27,6 @@ __all__ = [
     "ModifiedSignWeightedLinearRegression",
     "ModifiedTimeWeightedLinearRegression",
     "GlobalLocalRegression",
+    "HierarchicalRegression",
     "LinearMultiTargetRegression",
 ]
