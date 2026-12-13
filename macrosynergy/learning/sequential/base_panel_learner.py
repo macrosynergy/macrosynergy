@@ -22,6 +22,7 @@ from macrosynergy.compat import JOBLIB_RETURN_AS
 from macrosynergy.learning.splitters import (
     WalkForwardPanelSplit,
 )
+from macrosynergy.learning.model_selection import _PrefittedModelAverage
 from macrosynergy.management import categories_df
 from macrosynergy.management.types.qdf import QuantamentalDataFrame
 
@@ -737,9 +738,9 @@ class BasePanelLearner(ABC):
                 averaging_min_weight,
             )
             optim_model = _PrefittedModelAverage(
-                members=ensemble_members,
+                estimators=ensemble_members,
                 weights=model_weights
-            )
+            ).fit(X_train, y_train)
             optim_name = "ModelAverage"
             optim_score = np.nan
             optim_params = {
