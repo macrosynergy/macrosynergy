@@ -91,6 +91,8 @@ class MLPRegressor(BaseEstimator, RegressorMixin):
         Learning rate used by the optimizer. Default is 3e-4.
     weight_decay : float, optional
         Weight decay used by the optimizer. Default is 1e-4.
+    head_weight_decay : float, optional
+        Weight decay used by the optimizer for the head parameters. Default is 1e-4.
     reg_turnover : float, optional
         L2 regularization strength for the turnover in model outputs. Default is 0.
     reg_variance : float, optional
@@ -277,6 +279,7 @@ class MLPRegressor(BaseEstimator, RegressorMixin):
         batch_size = 32,
         learning_rate = 3e-4,
         weight_decay = 1e-4,
+        head_weight_decay = 1e-4,
         reg_turnover = 0,
         reg_variance = 0.0,
         reg_covariance = 0.0,
@@ -315,6 +318,7 @@ class MLPRegressor(BaseEstimator, RegressorMixin):
             batch_size = batch_size,
             learning_rate = learning_rate,
             weight_decay = weight_decay,
+            head_weight_decay = head_weight_decay,
             reg_turnover = reg_turnover,
             reg_variance = reg_variance,
             reg_covariance = reg_covariance,
@@ -352,6 +356,7 @@ class MLPRegressor(BaseEstimator, RegressorMixin):
         self.batch_size = batch_size
         self.learning_rate = learning_rate
         self.weight_decay = weight_decay
+        self.head_weight_decay = head_weight_decay
         self.reg_turnover = reg_turnover
         self.reg_variance = reg_variance
         self.reg_covariance = reg_covariance
@@ -527,7 +532,7 @@ class MLPRegressor(BaseEstimator, RegressorMixin):
                     )
     
                     # Set up optimizer 
-                    optim = self.make_optimizer(model, optimizer, self.learning_rate, self.weight_decay)
+                    optim = self.make_optimizer(model, optimizer, self.learning_rate, self.weight_decay, self.head_weight_decay)
 
                     # Make torch dataloaders
                     train_loader, _, _ = self.make_dataloaders_(
@@ -594,7 +599,7 @@ class MLPRegressor(BaseEstimator, RegressorMixin):
                         )
         
                         # Set up optimizer 
-                        optim = self.make_optimizer(model, optimizer, self.learning_rate, self.weight_decay)
+                        optim = self.make_optimizer(model, optimizer, self.learning_rate, self.weight_decay, self.head_weight_decay)
 
                         train_loader, train_loader_eval, valid_loader = self.make_dataloaders_(
                             train_dataset = train_dataset,
@@ -688,7 +693,7 @@ class MLPRegressor(BaseEstimator, RegressorMixin):
                             normalization = self.normalization, 
                         )
 
-                        optim = self.make_optimizer(final_model, optimizer, self.learning_rate, self.weight_decay)
+                        optim = self.make_optimizer(final_model, optimizer, self.learning_rate, self.weight_decay, self.head_weight_decay)
                         
                         if self.scheduler is not None:
                             scheduler = self.make_scheduler(optim, self.scheduler, int(self.mean_epochs_es), len(train_loader))
@@ -1005,15 +1010,27 @@ class MLPRegressor(BaseEstimator, RegressorMixin):
 
         return train_loader, train_loader_eval, valid_loader
     
-    def make_optimizer(self, model, optimizer_name, learning_rate, weight_decay):
+    def make_optimizer(self, model, optimizer_name, learning_rate, weight_decay, head_weight_decay):
         if optimizer_name == "AdamW":
-            optimizer = torch.optim.AdamW(model.parameters(), lr=learning_rate, weight_decay=weight_decay)
+            optimizer = torch.optim.AdamW([
+                {'params': [p for n, p in model.named_parameters() if 'head' not in n], 'weight_decay': weight_decay},
+                {'params': [p for n, p in model.named_parameters() if 'head' in n], 'weight_decay': head_weight_decay}
+            ], lr=learning_rate)
         elif optimizer_name == "SGD":
-            optimizer = torch.optim.SGD(model.parameters(), lr=learning_rate, weight_decay=weight_decay)
+            optimizer = torch.optim.SGD([
+                {'params': [p for n, p in model.named_parameters() if 'head' not in n], 'weight_decay': weight_decay},
+                {'params': [p for n, p in model.named_parameters() if 'head' in n], 'weight_decay': head_weight_decay}
+            ], lr=learning_rate)
         elif optimizer_name == "SGD+mom":
-            optimizer = torch.optim.SGD(model.parameters(), lr=learning_rate, weight_decay=weight_decay, momentum = 0.9)
+            optimizer = torch.optim.SGD([
+                {'params': [p for n, p in model.named_parameters() if 'head' not in n], 'weight_decay': weight_decay},
+                {'params': [p for n, p in model.named_parameters() if 'head' in n], 'weight_decay': head_weight_decay}
+            ], lr=learning_rate, momentum = 0.9)
         elif optimizer_name == "Adam":
-            optimizer = torch.optim.Adam(model.parameters(), lr=learning_rate, weight_decay=weight_decay)
+            optimizer = torch.optim.Adam([
+                {'params': [p for n, p in model.named_parameters() if 'head' not in n], 'weight_decay': weight_decay},
+                {'params': [p for n, p in model.named_parameters() if 'head' in n], 'weight_decay': head_weight_decay}
+            ], lr=learning_rate)
         else:
             # TODO: add LARS for large batch SGD training
             # TODO: add ability to pass in an optimizer class inheriting from torch.optim.Optimizer
@@ -1402,6 +1419,7 @@ class MLPRegressor(BaseEstimator, RegressorMixin):
         batch_size,
         learning_rate,
         weight_decay,
+        head_weight_decay,
         reg_turnover,
         reg_variance,
         reg_covariance,
@@ -1583,6 +1601,12 @@ class MLPRegressor(BaseEstimator, RegressorMixin):
             raise TypeError("weight_decay must be a real number.")
         if weight_decay < 0:
             raise ValueError("weight_decay must be non-negative.")
+
+        # head_weight_decay
+        if not isinstance(head_weight_decay, numbers.Real):
+            raise TypeError("head_weight_decay must be a real number.")
+        if head_weight_decay < 0:
+            raise ValueError("head_weight_decay must be non-negative.")
         
         # reg_turnover
         if not isinstance(reg_turnover, numbers.Real):
@@ -1847,6 +1871,7 @@ if __name__ == "__main__":
         batch_size = 16,
         learning_rate = 3e-4, 
         weight_decay = 1e-4,
+        head_weight_decay = 1e-2,
         reg_turnover = 1e-4,
         reg_variance = 100,
         reg_covariance = 1000,
