@@ -7,8 +7,6 @@ that benchmark.
 
 import logging
 import numbers
-import sys
-import warnings
 from typing import Dict, Iterable, List, Optional, Tuple, Union
 
 import numpy as np
@@ -30,14 +28,6 @@ from macrosynergy.securities.validate import (
 logger = logging.getLogger(__name__)
 
 
-class PortfolioAnalyserWarning(UserWarning):
-    """
-    Something about the inputs deserves attention but does not stop the analysis.
-
-    Every such warning is also recorded in :attr:`PortfolioAnalyser.diagnostics`.
-    """
-
-
 #: Accepted values of ``book_type``.
 BOOK_TYPES: Tuple[str, ...] = ("long_only", "long_short", "auto")
 #: Accepted values of ``leg`` in :meth:`PortfolioAnalyser.weight_stats`.
@@ -45,12 +35,9 @@ LEGS: Tuple[str, ...] = ("total", "long", "short")
 #: Accepted values of ``missing_return``.
 MISSING_RETURN_POLICIES: Tuple[str, ...] = ("raise", "zero")
 
-# Net exposure deviating from one by more than this makes the cash assumption of the
-# drift material enough to warn about when no cash return was supplied.
+# Net exposure deviating from one by more than this makes the 0% cash return the drift
+# assumes, when no ``r_cash`` is supplied, material enough to warn about.
 _CASH_WARN_THRESHOLD: float = 0.2
-
-# Tolerance for recognising a book scaled to +/-100% per leg.
-_LEG_NORMALISED_TOL: float = 1e-9
 
 
 #: Statistics reported for a standalone portfolio, i.e. ``active=False``.
@@ -1302,16 +1289,6 @@ class PortfolioAnalyser:
         weights skip a whole ``rebalance_freq`` period, which would let one turnover
         reading cover several rebalancings.
 
-    Warns
-    -----
-    PortfolioAnalyserWarning
-        Also recorded in ``diagnostics``. Issued when the weights look like percent
-        points, when the drift relies on the default 0% cash return for a book far
-        from fully invested, when a long/short book looks scaled to +/-100% per leg,
-        when no position is held on some dates, when a ``long_short`` book never
-        holds a short, and - from :meth:`weight_stats` - when a subgroup has too few
-        names for an autocorrelation or positions flip sign.
-
     Attributes
     ----------
     weights, benchmark, returns : pd.DataFrame
@@ -1333,9 +1310,6 @@ class PortfolioAnalyser:
         First and last date of the portfolio weights actually retained.
     book_type_ : str
         "long_only" or "long_short", the resolved ``book_type``.
-    diagnostics : pd.DataFrame
-        Every warning issued so far, with columns "date" (the first date concerned,
-        NaT when none applies), "code" and "message".
 
     Conventions
     -----------
@@ -1418,7 +1392,6 @@ class PortfolioAnalyser:
         self.eps = float(eps)
         self.missing_return = missing_return
         self.r_cash = r_cash
-        self._diagnostics: List[Dict[str, object]] = []
         self._drift_cache: Optional[pd.DataFrame] = None
 
         self.weights = self._trim(_as_wide(weights, "weights"), start, end)
@@ -1472,94 +1445,27 @@ class PortfolioAnalyser:
         )
 
         self._warn_if_percentage_weights()
-        self._warn_on_book_shape(r_cash_supplied=r_cash is not None)
+        if r_cash is None:
+            self._warn_if_cash_matters()
 
-    @property
-    def diagnostics(self) -> pd.DataFrame:
+    def _warn_if_cash_matters(self) -> None:
         """
-        Every warning issued so far: columns "date", "code" and "message".
+        Warn when the drift's default 0% cash return applies to a book far from fully
+        invested, i.e. when it moves the turnover baseline materially.
         """
-        frame = pd.DataFrame(self._diagnostics, columns=["date", "code", "message"])
-        frame["date"] = pd.to_datetime(frame["date"])
-        return frame
-
-    def _warn(
-        self, code: str, message: str, date: Optional[pd.Timestamp] = None
-    ) -> None:
-        """
-        Issue a :class:`PortfolioAnalyserWarning` and record it in ``diagnostics``.
-
-        A warning already recorded with the same date, code and message is neither
-        recorded nor issued again, so that repeated calls do not pile up duplicates.
-        """
-        date = pd.NaT if date is None else pd.Timestamp(date)
-        if any(
-            seen["code"] == code
-            and seen["message"] == message
-            and (seen["date"] == date or (pd.isna(seen["date"]) and pd.isna(date)))
-            for seen in self._diagnostics
-        ):
+        if self.returns is None or len(self.trade_dates) < 2:
             return
-        self._diagnostics.append({"date": date, "code": code, "message": message})
-        # Attributed to the first frame outside this module, i.e. the caller's line.
-        level, frame = 1, sys._getframe(0)
-        while frame is not None and frame.f_code.co_filename == __file__:
-            level, frame = level + 1, frame.f_back
-        warnings.warn(f"[{code}] {message}", PortfolioAnalyserWarning, stacklevel=level)
-
-    def _warn_on_book_shape(self, r_cash_supplied: bool) -> None:
-        """
-        Warn about features of the weights that make the results easy to misread.
-        """
-        w = self.weights.fillna(0.0)
-        gross = w.abs().sum(axis=1)
-        net = w.sum(axis=1)
-        eps = self.eps
-
-        empty = gross < eps
-        if empty.any():
-            self._warn(
-                "gross_below_eps",
-                f"{int(empty.sum())} date(s) hold no position (gross exposure below "
-                f"eps={eps:g}); effective N, the autocorrelations and the other "
-                "statistics normalised by gross exposure are NaN there.",
-                gross.index[empty.to_numpy()][0],
-            )
-
-        if self.returns is not None and not r_cash_supplied:
-            anchors = self.trade_dates[:-1]
-            uninvested = (1.0 - net.reindex(anchors)).abs() > _CASH_WARN_THRESHOLD
-            if uninvested.any():
-                self._warn(
-                    "cash_return_assumed_zero",
-                    f"Net exposure differs from 100% by more than "
-                    f"{100 * _CASH_WARN_THRESHOLD:.0f}pp on {int(uninvested.sum())} "
-                    "rebalancing date(s), and no `r_cash` was supplied: the drift "
-                    "between rebalancings assumes a 0% return on the cash balance "
-                    "(1 - net). Pass `r_cash` to drift it at the actual rate.",
-                    anchors[uninvested.to_numpy()][0],
-                )
-
-        if self.book_type_ != "long_short":
-            return
-        held = ~empty
-        if held.any() and (
-            ((gross[held] - 2.0).abs() <= _LEG_NORMALISED_TOL).all()
-            and (net[held].abs() <= _LEG_NORMALISED_TOL).all()
-        ):
-            self._warn(
-                "looks_leg_normalised",
-                "Gross exposure is exactly 200% with zero net on every date, which "
-                "looks like each leg scaled to +/-100% rather than weights on NAV. "
-                "Turnover and weights are reported on the scale given, i.e. per unit "
-                "of one leg; rescale to the book's actual NAV exposure if that is not "
-                "what you intend.",
-            )
-        if not (w < -eps).to_numpy().any():
-            self._warn(
-                "no_shorts_held",
-                "book_type is 'long_short' but no short position is ever held; the "
-                "short-leg statistics are empty.",
+        net = self.weights.fillna(0.0).sum(axis=1).reindex(self.trade_dates[:-1])
+        uninvested = (1.0 - net).abs() > _CASH_WARN_THRESHOLD
+        if uninvested.any():
+            logger.warning(
+                "Net exposure differs from 100%% by more than %.0fpp on %d rebalancing "
+                "date(s), first on %s, and no `r_cash` was supplied: the drift between "
+                "rebalancings assumes a 0%% return on the cash balance (1 - net). Pass "
+                "`r_cash` to drift it at the actual rate.",
+                100 * _CASH_WARN_THRESHOLD,
+                int(uninvested.sum()),
+                f"{net.index[uninvested.to_numpy()][0]:%Y-%m-%d}",
             )
 
     @staticmethod
@@ -1740,14 +1646,6 @@ class PortfolioAnalyser:
                 "percentage points rather than fractions; reported weights and "
                 "turnovers will be overstated by a factor of 100.",
                 typical,
-            )
-            self._warn(
-                "weights_look_like_percent",
-                f"Weights look like percent points: the median gross exposure is "
-                f"{typical:.1f} (above {_PCT_WEIGHT_THRESHOLD:g}), where a long-only "
-                "book on NAV sums to about 1. Divide the weights by 100 if they are in "
-                "percent; reported weights and turnovers are otherwise overstated "
-                "100-fold.",
             )
 
     def _resolve_frames(self, active: bool) -> Tuple[pd.DataFrame, ...]:
@@ -1964,10 +1862,11 @@ class PortfolioAnalyser:
         ``benchmark_only_n`` - and the turnovers, annualised or not, are contributions
         that sum across subgroups to the whole-portfolio figure. ``effective_n`` and
         the autocorrelations are normalised within the subgroup and do not aggregate.
-        For a long/short book the same holds of the long and short counts, weights
-        and every traded amount; ``cash`` is reported for the whole book only (NaN
-        per group), and the per-group effective N and autocorrelations are normalised
-        by the group's gross exposure or leg, never its net.
+        For a long/short book the same holds of each statistic's ``_long`` and
+        ``_short`` versions, which also sum across the two legs to the book's figure;
+        ``turnover_pct_gross``, ``n_flips`` and ``sign_persistence`` are per-group
+        readings. Effective N and the autocorrelations are normalised by the group's
+        gross exposure or leg, never its net.
 
         The standalone statistics drift the book between rebalancings on NAV (see the
         class Conventions), which needs a return for every held security over each
@@ -2015,7 +1914,7 @@ class PortfolioAnalyser:
                 f"leg={leg!r} needs a long/short book, but book_type resolved to "
                 f"{self.book_type_!r}. Pass book_type='long_short' to the analyser."
             )
-        if by_group and self._group_map is None and not active:
+        if by_group and self._group_map is None:
             raise ValueError(
                 "`groups` must be supplied to PortfolioAnalyser for subgroup "
                 "statistics."
@@ -2078,11 +1977,6 @@ class PortfolioAnalyser:
 
         if not by_group:
             return self._tidy(self._weight_stats_block(frames, carries, columns), None)
-        if self._group_map is None:
-            raise ValueError(
-                "`groups` must be supplied to PortfolioAnalyser for subgroup "
-                "statistics."
-            )
         labels = _group_labels(columns, self._group_map, self.other_label)
         grouped = {
             label: self._weight_stats_block(
@@ -2113,87 +2007,31 @@ class PortfolioAnalyser:
         Statistics of the portfolio's own weights; see :meth:`weight_stats`.
         """
         weights = self.weights
-        columns = weights.columns
         trade_dates = self.trade_dates.intersection(weights.index)
         carried = self._standalone_carried()
 
-        if self.book_type_ == "long_only":
-            frames, carries = (weights,), (carried,)
-
-            def block(cols: pd.Index) -> pd.DataFrame:
-                return self._weight_stats_block(frames, carries, cols)
-
-        else:
-
-            def block(cols: pd.Index) -> pd.DataFrame:
-                return _long_short_block(
-                    weights,
-                    carried,
-                    trade_dates,
-                    cols,
-                    self.eps,
-                    self.rebalancings_per_year,
-                )
+        def block(cols: pd.Index) -> pd.DataFrame:
+            if self.book_type_ == "long_only":
+                return self._weight_stats_block((weights,), (carried,), cols)
+            return _long_short_block(
+                weights,
+                carried,
+                trade_dates,
+                cols,
+                self.eps,
+                self.rebalancings_per_year,
+            )
 
         if by_group:
-            labels = _group_labels(columns, self._group_map, self.other_label)
-            members = {
-                label: labels.index[labels == label]
+            labels = _group_labels(weights.columns, self._group_map, self.other_label)
+            grouped = {
+                label: block(labels.index[labels == label])
                 for label in sorted(labels.unique())
             }
-            for label, cols in members.items():
-                self._warn_if_too_few_for_autocorr(label, cols, trade_dates)
-            stats = self._tidy(
-                None, {label: block(cols) for label, cols in members.items()}
-            )
+            stats = self._tidy(None, grouped)
         else:
-            stats = self._tidy(block(columns), None)
-
-        if self.book_type_ == "long_short":
-            self._warn_on_flips(
-                stats.groupby("real_date")[["n_flips"]].sum(min_count=1)
-            )
-        if leg != "total":
-            stats = _leg_view(stats, leg)
-        return stats
-
-    def _warn_on_flips(self, whole: pd.DataFrame) -> None:
-        """
-        Note, for information, that positions flipped between long and short.
-        """
-        flips = whole["n_flips"].dropna()
-        flipped = flips[flips > 0]
-        if len(flipped):
-            self._warn(
-                "sign_flips",
-                f"{int(flipped.sum())} position(s) flipped between long and short at "
-                f"{len(flipped)} rebalancing(s). Each flip closes one leg and opens the "
-                "other, so it counts in both long_turnover and short_turnover.",
-                flipped.index[0],
-            )
-
-    def _warn_if_too_few_for_autocorr(
-        self, label: str, cols: pd.Index, trade_dates: pd.DatetimeIndex
-    ) -> None:
-        """
-        Warn when a subgroup holds too few securities for an autocorrelation.
-        """
-        later, earlier = trade_dates[1:], trade_dates[:-1]
-        if not len(later):
-            return
-        w = self.weights[cols].fillna(0.0).abs() > self.eps
-        relevant = (
-            w.reindex(index=later).to_numpy() | w.reindex(index=earlier).to_numpy()
-        ).sum(axis=1)
-        short = relevant < 2
-        if short.any():
-            self._warn(
-                "group_too_small_for_autocorr",
-                f"Group '{label}' holds fewer than two securities across "
-                f"{int(short.sum())} of {len(later)} pair(s) of consecutive "
-                "rebalancings, so its weight autocorrelation is NaN there.",
-                later[short][0],
-            )
+            stats = self._tidy(block(weights.columns), None)
+        return stats if leg == "total" else _leg_view(stats, leg)
 
     def _stats_to_qdf(
         self, stats: pd.DataFrame, xcat_prefix: str

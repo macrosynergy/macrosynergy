@@ -5,7 +5,6 @@
     STANDALONE_WEIGHT_STATS,
     WEIGHT_STAT_LABELS,
     PortfolioAnalyser,
-    PortfolioAnalyserWarning,
     PortfolioInputError,
     weight_stat_labels,
 )
@@ -19,7 +18,6 @@ __all__ = [
     "STANDALONE_WEIGHT_STATS",
     "WEIGHT_STAT_LABELS",
     "PortfolioAnalyser",
-    "PortfolioAnalyserWarning",
     "PortfolioInputError",
     "weight_stat_labels",
     "compute_daily_weights",
