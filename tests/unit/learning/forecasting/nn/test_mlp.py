@@ -4,6 +4,7 @@ import numpy as np
 import pandas as pd
 
 from parameterized import parameterized
+from plum import Val
 import torch
 import torch.nn as nn
 
@@ -1710,3 +1711,106 @@ class TestMLPRegressor(unittest.TestCase):
         expected_decay = 0.5 ** ((len(correlations)-1-np.arange(len(correlations))) / 36)
         rho = spearmanr(correlations, expected_decay)[0]
         self.assertGreater(rho, 0.5)
+
+    def test_valid_head_weight_decay(self):
+        """
+        If we run a model with no head_weight_decay specified, one will small head_weight_decay
+        and one with a larger head_weight_decay, the average magnitude of the head weights should be
+        progressively smaller.
+        """
+        model_no_decay = MLPRegressor(
+            n_latent = 4,
+            fit_encoder_intercept = True,
+            fit_head_intercept = True,
+            encoder_activation = "relu",
+            head_activation = "tanh",
+            loss_func = msl.NegSharpeRatio(),
+            epochs = 30,
+            patience = None,
+            min_delta = 0.001,
+            learning_rate = 1e-2,
+        ).fit(self.X, self.y)
+
+        model_small_decay = MLPRegressor(
+            head_weight_decay = 0.1,
+            n_latent = 4,
+            fit_encoder_intercept = True,
+            fit_head_intercept = True,
+            encoder_activation = "relu",
+            head_activation = "tanh",
+            loss_func = msl.NegSharpeRatio(),
+            epochs = 30,
+            patience = None,
+            min_delta = 0.001,
+            learning_rate = 1e-2,
+        ).fit(self.X, self.y)
+
+        model_large_decay = MLPRegressor(
+            head_weight_decay = 1.0,
+            n_latent = 4,
+            fit_encoder_intercept = True,
+            fit_head_intercept = True,
+            encoder_activation = "relu",
+            head_activation = "tanh",
+            loss_func = msl.NegSharpeRatio(),
+            epochs = 30,
+            patience = None,
+            min_delta = 0.001,
+            learning_rate = 1e-2,
+        ).fit(self.X, self.y)
+
+        # Check that the average magnitude of the head weights decreases with increasing head_weight_decay
+        model_no_decay_head_parameters = [p.detach().numpy() for p in model_no_decay.models[0].head.parameters()]
+        model_small_decay_head_parameters = [p.detach().numpy() for p in model_small_decay.models[0].head.parameters()]
+        model_large_decay_head_parameters = [p.detach().numpy() for p in model_large_decay.models[0].head.parameters()]
+
+        model_no_decay_head_avgweight = np.mean([np.abs(p).mean() for p in model_no_decay_head_parameters])
+        model_small_decay_head_avgweight = np.mean([np.abs(p).mean() for p in model_small_decay_head_parameters])
+        model_large_decay_head_avgweight = np.mean([np.abs(p).mean() for p in model_large_decay_head_parameters])
+
+        self.assertGreater(model_no_decay_head_avgweight, model_small_decay_head_avgweight)
+        self.assertGreater(model_small_decay_head_avgweight, model_large_decay_head_avgweight)
+
+    def test_types_head_weight_decay(self):
+        with self.assertRaises(TypeError):
+            MLPRegressor(
+                head_weight_decay = "invalid_type",
+                n_latent = 4,
+                fit_encoder_intercept = True,
+                fit_head_intercept = True,
+                encoder_activation = "relu",
+                head_activation = "tanh",
+                loss_func = msl.NegSharpeRatio(),
+                epochs = 30,
+                patience = None,
+                min_delta = 0.001,
+                learning_rate = 1e-2,
+            ).fit(self.X, self.y)
+        with self.assertRaises(TypeError):
+            MLPRegressor(
+                head_weight_decay = None,
+                n_latent = 4,
+                fit_encoder_intercept = True,
+                fit_head_intercept = True,
+                encoder_activation = "relu",
+                head_activation = "tanh",
+                loss_func = msl.NegSharpeRatio(),
+                epochs = 30,
+                patience = None,
+                min_delta = 0.001,
+                learning_rate = 1e-2,
+            ).fit(self.X, self.y)
+        with self.assertRaises(ValueError):
+            MLPRegressor(
+                head_weight_decay = -0.1,
+                n_latent = 4,
+                fit_encoder_intercept = True,
+                fit_head_intercept = True,
+                encoder_activation = "relu",
+                head_activation = "tanh",
+                loss_func = msl.NegSharpeRatio(),
+                epochs = 30,
+                patience = None,
+                min_delta = 0.001,
+                learning_rate = 1e-2,
+            ).fit(self.X, self.y)
