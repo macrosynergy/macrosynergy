@@ -13,6 +13,7 @@ from macrosynergy.management.types import QuantamentalDataFrame
 from macrosynergy.management.utils.df_utils import _long_to_wide, _wide_to_long
 
 from macrosynergy.securities.validate import (
+    PortfolioInputError,
     _validate_frequency,
     _validate_constituents,
     _validate_returns,
@@ -103,56 +104,210 @@ def _build_reconstitution_membership(
     return result
 
 
+def _cash_return_path(
+    r_cash: Optional[Union[float, pd.Series]], index: pd.DatetimeIndex
+) -> pd.Series:
+    """
+    Return on cash per date as a decimal fraction, NaN where a series has no value.
+
+    Parameters
+    ----------
+    r_cash : float or pd.Series or None
+        Cash return in percentage points per observation, as single-security returns
+        are; a series is indexed by date. None means 0%.
+    index : pd.DatetimeIndex
+        Dates the path is wanted on.
+
+    Returns
+    -------
+    pd.Series
+        One value per date of ``index``.
+    """
+    if isinstance(r_cash, pd.Series):
+        series = r_cash.astype(float)
+        series.index = pd.to_datetime(series.index)
+        return series.reindex(index) / 100.0
+    rate = 0.0 if r_cash is None else float(r_cash) / 100.0
+    return pd.Series(rate, index=index)
+
+
+def _checked_drift_returns(
+    initial_w: pd.DataFrame,
+    rets: pd.DataFrame,
+    cash: pd.Series,
+    r_cash: pd.Series,
+    eps: float,
+    missing_return: str,
+) -> Tuple[pd.DataFrame, pd.Series]:
+    """
+    Check the returns a NAV drift is about to compound.
+
+    Only positions in force matter: a security not held drifts from zero to zero
+    whatever its return, so its return is set to zero rather than reported.
+
+    Parameters
+    ----------
+    initial_w : pd.DataFrame
+        Weight in force on each row, as fractions of NAV.
+    rets : pd.DataFrame
+        Returns compounded on each row, as decimal fractions.
+    cash : pd.Series
+        Cash weight in force on each row, ``1 - net``.
+    r_cash : pd.Series
+        Return on cash on each row, as a decimal fraction.
+    eps : float
+        A position is held where its absolute weight exceeds ``eps``.
+    missing_return : str
+        "raise" for an error on a missing return of a held position, "zero" to
+        treat it as 0%.
+
+    Raises
+    ------
+    PortfolioInputError
+        If a held position, or a cash balance, has a missing or non-finite return
+        and ``missing_return`` is "raise", or a return of -100% or worse.
+
+    Returns
+    -------
+    rets, r_cash
+        The inputs with every non-finite entry set to zero.
+    """
+    held = initial_w.abs() > eps
+    finite = np.isfinite(rets)
+    missing = held & ~finite
+    if missing_return == "raise" and missing.to_numpy().any():
+        row, col = np.argwhere(missing.to_numpy())[0]
+        raise PortfolioInputError(
+            f"`returns` has no finite value for held security {rets.columns[col]} on "
+            f"{rets.index[row]:%Y-%m-%d} ({int(missing.to_numpy().sum())} held "
+            "(security, date) pair(s) in all). Supply the returns, or pass "
+            "missing_return='zero' to treat a missing return as 0%."
+        )
+    rets = rets.where(finite, 0.0)
+    wiped = held & (rets <= -1.0)
+    if wiped.to_numpy().any():
+        row, col = np.argwhere(wiped.to_numpy())[0]
+        raise PortfolioInputError(
+            f"`returns` holds a return of -100% or worse for held security "
+            f"{rets.columns[col]} on {rets.index[row]:%Y-%m-%d}; a weight on NAV "
+            "cannot drift through a total loss. Check the returns are in percentage "
+            "points."
+        )
+
+    cash_held = cash.abs() > eps
+    if missing_return == "raise" and (cash_held & ~np.isfinite(r_cash)).any():
+        raise PortfolioInputError(
+            "`r_cash` has no value on a date where the book holds a cash balance. "
+            "Extend the series to cover every date, or pass missing_return='zero'."
+        )
+    r_cash = r_cash.where(np.isfinite(r_cash), 0.0)
+    if (cash_held & (r_cash <= -1.0)).any():
+        raise PortfolioInputError(
+            "`r_cash` holds a return of -100% or worse; pass it in percentage points."
+        )
+    return rets, r_cash
+
+
 def _apply_weight_drift(
     target_wide: pd.DataFrame,
     ret_wide: pd.DataFrame,
-    rebal_periods: pd.PeriodIndex,
+    rebal_periods: Union[pd.PeriodIndex, np.ndarray],
+    nav_basis: bool = False,
+    r_cash: Optional[Union[float, pd.Series]] = None,
+    eps: float = 1e-8,
+    missing_return: str = "raise",
+    lag_returns: bool = True,
 ) -> pd.DataFrame:
     """
     Let target weights drift with returns within each rebalancing period.
 
-    On the first day of a period the portfolio is set to the target weights,
-    normalised over the securities in force: ``1 / N`` for equal weighting, or
-    ``target_i / total_target`` for a custom weighting. On day ``d`` of the period the
-    unnormalised weight is ``w_i(0) * prod_{t=0}^{d-1}(1 + r_i(t))``, i.e. the
-    cumulative product is shifted so that day 0 carries the initial weight and day
-    ``d`` reflects returns through day ``d - 1``. Each row is then normalised to sum
-    to one.
+    The weight on day ``d`` of a period is ``w_i(0) * G_i(d) / D(d)``, where ``G_i``
+    compounds the security's returns since the start of the period and ``D`` is a
+    denominator that depends on the basis:
+
+    - Index basis (default, long-only): ``w_i(0)`` is the target normalised over the
+      securities in force (``1 / N`` for equal weighting, ``target_i / total_target``
+      for a custom one) and ``D`` is the sum of the drifted weights, so every row
+      sums to one. A missing return is skipped by the cumulative product.
+    - NAV basis (``nav_basis=True``, long/short): ``w_i(0)`` is the first target of
+      the period as a fraction of NAV, never rescaled, and ``D`` is NAV growth,
+      ``sum(w(0) * G) + (1 - net) * G_cash``, with cash compounding at ``r_cash``.
+      Unlike the sum of the weights, NAV growth does not approach zero on a
+      market-neutral book. Returns of held positions are checked first, see
+      :func:`_checked_drift_returns`, and a non-positive NAV raises.
 
     Parameters
     ----------
     target_wide : pd.DataFrame
-        Wide-format target weights (rows = dates, columns = cids), already snapped to
-        the reconstitution cadence. Need not be normalised.
+        Wide-format target weights (rows = dates, columns = cids). Need not be
+        normalised.
     ret_wide : pd.DataFrame
         Wide-format returns on the same index and columns, expressed as decimal
         fractions (not percentage points).
-    rebal_periods : pd.PeriodIndex
-        Rebalancing period label of each row, as produced by
-        :func:`_assign_period_labels`.
+    rebal_periods : pd.PeriodIndex or np.ndarray
+        Rebalancing period of each row, as produced by :func:`_assign_period_labels`,
+        or any label per row that is constant within a period.
+    nav_basis : bool, default False
+        Drift on NAV rather than renormalising, as described above.
+    r_cash : float or pd.Series, optional
+        NAV basis only: return on cash in percentage points per row. None means 0%.
+    eps : float, default 1e-8
+        NAV basis only: a position is held where its absolute weight exceeds ``eps``.
+    missing_return : str, default "raise"
+        NAV basis only: "raise" or "zero"; see :func:`_checked_drift_returns`.
+    lag_returns : bool, default True
+        If True, day ``d`` reflects returns through day ``d - 1``, so day 0 carries
+        the target. If False, through day ``d`` itself, so the last row of a period
+        is the book just before the next reset.
 
     Returns
     -------
     pd.DataFrame
-        Wide-format daily drifting weights with the same shape as ``target_wide``,
-        each row summing to one where any weight is in force and to zero otherwise.
+        Wide-format daily drifting weights with the same shape as ``target_wide``.
+        On the index basis each row sums to one where any weight is in force and to
+        zero otherwise; on the NAV basis each row sums to the drifted net exposure.
     """
-    # Initial target weights per period, normalised over the period's constituents.
-    total_w_denominator = (
-        target_wide.groupby(rebal_periods).transform("first").sum(axis=1)
-    )
-    initial_w = target_wide.div(
-        total_w_denominator.replace(0, np.nan), axis=0
-    ).fillna(0.0)
+    first = target_wide.groupby(rebal_periods).transform("first")
+    if nav_basis:
+        initial_w = first
+        cash = 1.0 - initial_w.sum(axis=1)
+        rets = ret_wide.copy()
+        r_c = _cash_return_path(r_cash, ret_wide.index)
+        if lag_returns:
+            # The last day of a period is reset away before its return is earned.
+            codes = pd.factorize(np.asarray(rebal_periods))[0]
+            unused = np.append(codes[1:] != codes[:-1], True)
+            rets.iloc[unused] = 0.0
+            r_c.iloc[unused] = 0.0
+        rets, r_c = _checked_drift_returns(
+            initial_w, rets, cash, r_c, eps, missing_return
+        )
+    else:
+        initial_w = target_wide.div(
+            first.sum(axis=1).replace(0, np.nan), axis=0
+        ).fillna(0.0)
+        rets = ret_wide
 
-    # Cumulative growth factor within each period, shifted so day 0 = 1.0
-    growth = (1 + ret_wide).groupby(rebal_periods).cumprod()
-    growth_shifted = growth.groupby(rebal_periods).shift(1).fillna(1.0)
+    growth = (1 + rets).groupby(rebal_periods).cumprod()
+    if lag_returns:
+        growth = growth.groupby(rebal_periods).shift(1).fillna(1.0)
+    weights_raw = initial_w * growth
 
-    weights_raw = initial_w * growth_shifted
-
-    row_sums = weights_raw.sum(axis=1).replace(0, np.nan)
-    return weights_raw.div(row_sums, axis=0).fillna(0.0)
+    denominator = weights_raw.sum(axis=1)
+    if nav_basis:
+        growth_c = (1 + r_c).groupby(rebal_periods).cumprod()
+        if lag_returns:
+            growth_c = growth_c.groupby(rebal_periods).shift(1).fillna(1.0)
+        denominator = denominator + cash * growth_c
+        if (denominator <= 0.0).any():
+            raise PortfolioInputError(
+                "The book's NAV is wiped out on "
+                f"{denominator.index[denominator.to_numpy() <= 0.0][0]:%Y-%m-%d}: the "
+                "weights and returns imply a loss of all capital, which no weight on "
+                "NAV can describe. Check that weights are fractions of NAV and returns "
+                "are in percentage points."
+            )
+    return weights_raw.div(denominator.replace(0, np.nan), axis=0).fillna(0.0)
 
 
 def _apply_er_formula(
