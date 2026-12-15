@@ -631,13 +631,10 @@ def _cluster_returns(
         rets = rets.unstack(level=0).reindex(columns=cids)
         if relative_returns:
             rets = rets.sub(rets.mean(axis=1), axis=0)
-        corr = rets.corr(min_periods=min_overlap).to_numpy()
 
-        corr = np.nan_to_num(corr, nan=0.0)
-        np.fill_diagonal(corr, 1)
-
+        corr = rets.corr(min_periods=min_overlap).fillna(0).to_numpy()
+        # Rounding can push a correlation just above 1, making the sqrt NaN
         dist = np.sqrt(np.clip(0.5 * (1 - corr), 0, None))
-        np.fill_diagonal(dist, 0)
 
         linkage_matrix = hierarchy.linkage(
             y=squareform(dist, checks=False), method=linkage
