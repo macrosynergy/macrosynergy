@@ -513,11 +513,35 @@ class TestHierarchicalRegression:
                 preds[mask], coefs[0] + X.values[mask] @ coefs[1:]
             )
 
-    def test_n_clusters_above_number_of_cids_falls_back(self, panel):
+    def test_list_of_groups_matches_dict_labelled_by_position(self, panel):
+        X, y = panel
+
+        listed = HierarchicalRegression(groups=list(GROUPS.values())).fit(X, y)
+        mapped = HierarchicalRegression(groups=GROUPS).fit(X, y)
+
+        assert listed.groups_ == [0, 1]
+        assert listed.cid_to_group_ == {"AUD": 0, "CAD": 0, "GBP": 1, "USD": 1}
+        for cid in CIDS:
+            np.testing.assert_allclose(listed.cid_coefs_[cid], mapped.cid_coefs_[cid])
+
+    def test_integer_groups_clusters_cids_on_returns(self):
+        y = make_block_returns()
+        X = pd.DataFrame(
+            data=np.random.default_rng(0).normal(size=(len(y), 2)),
+            index=y.index,
+            columns=["CRY", "GROWTH"],
+        )
+
+        model = HierarchicalRegression(groups=2).fit(X, y)
+
+        assert model.clusters_ == {0: ["AUD", "GBP"], 1: ["CAD", "USD"]}
+        assert model.groups_ == [0, 1]
+
+    def test_integer_groups_above_number_of_cids_falls_back(self, panel):
         X, y = panel
 
         with pytest.warns(UserWarning, match="Falling back"):
-            model = HierarchicalRegression(groups="cluster", n_clusters=10).fit(X, y)
+            model = HierarchicalRegression(groups=10).fit(X, y)
 
         assert model.n_groups_ == 1
 
@@ -525,7 +549,7 @@ class TestHierarchicalRegression:
         "first, second",
         [
             ({"groups": GROUPS}, {"groups": None}),
-            ({"groups": "cluster"}, {"groups": GROUPS}),
+            ({"groups": 2}, {"groups": GROUPS}),
             ({"shrink_to_global": True}, {"shrink_to_global": False}),
         ],
     )
@@ -544,11 +568,13 @@ class TestHierarchicalRegression:
         "params, error",
         [
             ({"groups": ["AUD", "CAD"]}, TypeError),
-            ({"groups": "kmeans"}, TypeError),
-            ({"groups": "cluster", "n_clusters": 2.0}, TypeError),
-            ({"groups": "cluster", "min_overlap": 36.0}, TypeError),
-            ({"groups": "cluster", "n_clusters": 0}, ValueError),
-            ({"groups": "cluster", "min_overlap": 1}, ValueError),
+            ({"groups": "cluster"}, TypeError),
+            ({"groups": 2.0}, TypeError),
+            ({"groups": True}, TypeError),
+            ({"groups": 2, "min_overlap": 36.0}, TypeError),
+            ({"groups": 0}, ValueError),
+            ({"groups": 2, "min_overlap": 1}, ValueError),
+            ({"groups": [["AUD", "CAD"], ["CAD", "GBP", "USD"]]}, ValueError),
             ({"groups": GROUPS, "scale_group_lambda": 1}, TypeError),
         ],
     )

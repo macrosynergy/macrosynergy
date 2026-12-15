@@ -63,7 +63,7 @@ class TestFit:
         X, y = panel
 
         rc = ReturnClusterer(col_name="GROUP", n_clusters=3).fit(X, y)
-        hr = HierarchicalRegression(groups="cluster", n_clusters=3).fit(X, y)
+        hr = HierarchicalRegression(groups=3).fit(X, y)
 
         assert rc.clusters_ == hr.clusters_
 
