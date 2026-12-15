@@ -210,15 +210,23 @@ class HierarchicalRegression(BaseEstimator, RegressorMixin):
         self._set_cross_section_sufficient_statistics(X, y, sample_weight)
         self._set_groups(X, y)
 
+        # Each coefficient row is shrunk towards its parent row. parents[r] is
+        # the index of that row, or -1 for a root, which is shrunk towards zero.
         parents, lambdas = self._coef_hierarchy()
 
-        # Row r of diff_matrix_ @ weights is beta_r - beta_parent(r)
+        # diff_matrix_ has shape (n_rows, n_rows). Row r has +1 in column r (the
+        # row itself) and -1 in column parents[r] (its parent), so row r of
+        # diff_matrix_ @ weights is beta_r - beta_parent(r). A root has only the
+        # +1, so its row is beta_r, i.e. shrunk towards zero.
         n_rows = parents.shape[0]
-        children = np.flatnonzero(parents >= 0)
+        children = np.flatnonzero(parents >= 0)  # rows that have a parent
         self.diff_matrix_ = np.eye(n_rows)
         self.diff_matrix_[children, parents[children]] = -1
 
-        # shrinkage_[r, j] is the penalty strength on feature j of row r
+        # shrinkage_ has shape (n_rows, n_features), the shape of diff_matrix_ @ weights.
+        # Entry (r, j) is the penalty strength on feature j of row r. Every feature of
+        # row r gets lambdas[r]. The penalty is then
+        # sum(shrinkage_ * (diff_matrix_ @ weights) ** 2).
         self.shrinkage_ = np.repeat(lambdas[:, None], self.n_features_, axis=1)
         if self.fit_intercept and not self.shrink_intercept:
             self.shrinkage_[parents < 0, 0] = 0  # don't shrink top level intercept
@@ -669,13 +677,42 @@ def _coef_hierarchy(
     shrink_to_global: bool = True,
     scale_group_lambda: bool = False,
 ) -> Tuple[np.ndarray, np.ndarray]:
+    """
+    Arrange the coefficient rows as a tree. For each row, return the row it is
+    shrunk towards and how strongly.
+
+    All coefficient vectors are stacked into one (n_rows, n_features) matrix
+    in this order:
+
+        rows 0 .. n_cids - 1              local coefficients, in cids order
+        rows n_cids .. n_cids + G - 1     group coefficients, in groups order
+                                          (when groups is not None)
+        row n_rows - 1                    global coefficients
+                                          (when shrink_to_global is True)
+
+    The returned arrays are indexed by row:
+
+    * parents[r] is the index of the parent row of r, the row whose coefficients
+      r is shrunk towards. -1 marks a root, which has no parent and whose slopes
+      are shrunk towards zero.
+    * lambdas[r] is the strength of the penalty pulling row r towards its parent,
+      or towards zero when r is a root.
+
+    Example: cids = [A, B, C], with A and B in group 0, C in group 1, and
+    shrink_to_global=True. The rows are [A, B, C, g0, g1, global], and
+
+        parents = [3, 3, 4, 5, 5, -1]
+        lambdas = [local, local, local, group, group, global]
+    """
     n_cids = len(cids)
 
     # Local rows start at the top of the hierarchy, as roots with parent -1
     parents = [-1] * n_cids
     lambdas = [local_lambda] * n_cids
 
-    # Each local row points at its group row, and the group rows become the roots
+    # Add one row per group, after the local rows. group_rows maps each group
+    # label to its row index. Each local row takes its group's row as parent,
+    # and the group rows become the roots.
     if groups is not None:
         group_rows = {group: n_cids + k for k, group in enumerate(groups)}
         parents = [group_rows[cid_to_group[cid]] for cid in cids]
@@ -684,7 +721,10 @@ def _coef_hierarchy(
             group_lambda = group_lambda / len(groups)
         lambdas += [group_lambda] * len(groups)
 
-    # The current roots point at one global row, which becomes the only root
+    # Add the global row last. Every current root (the group rows, or the local
+    # rows when groups is None) takes the global row as parent, and the global
+    # row becomes the only root. Lambdas are unchanged: those rows are now
+    # shrunk towards the global row instead of towards zero.
     if shrink_to_global:
         global_row = len(parents)
         parents = [global_row if p == -1 else p for p in parents] + [-1]
