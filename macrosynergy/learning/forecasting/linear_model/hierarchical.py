@@ -205,7 +205,7 @@ class HierarchicalRegression(BaseEstimator, RegressorMixin):
         self.n_cids_ = len(self.cids_)
         self.n_features_ = X.shape[1]
 
-        self._set_cid_sufficient_statistics(X, y, sample_weight)
+        self._set_cross_section_sufficient_statistics(X, y, sample_weight)
         self._set_groups(X, y)
 
         parents, lambdas = self._coef_hierarchy()
@@ -328,9 +328,9 @@ class HierarchicalRegression(BaseEstimator, RegressorMixin):
             xty=self.Xty_cid_,
         )
 
-    def _set_cid_sufficient_statistics(self, X, y, sample_weight):
+    def _set_cross_section_sufficient_statistics(self, X, y, sample_weight):
         """
-        For each cid compute the following statistics:
+        For each cross-section compute the following statistics:
             * X^T W X / s
             * X^T W y / s
             * y^T W y / s
