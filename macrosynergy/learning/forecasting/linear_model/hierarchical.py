@@ -1,3 +1,4 @@
+import numbers
 import warnings
 from typing import Dict, List, Optional, Tuple, Union
 
@@ -36,7 +37,8 @@ class HierarchicalRegression(BaseEstimator, RegressorMixin):
         Mapping of group names to list-likes of cross-sections. If "cluster", the
         groups are instead formed at fit time by hierarchical agglomerative clustering
         of the correlations between the returns of the cross-sections. Default is None,
-        meaning that local coefficients are shrunk directly towards the global coefficients.
+        meaning that local coefficients are shrunk directly towards the global
+        coefficients.
     group_lambda : float, default=1
         Regularization strength to pull group coefficients towards global coefficients.
         When shrink_to_global=False, group slopes are instead pulled towards zero
@@ -426,9 +428,9 @@ class HierarchicalRegression(BaseEstimator, RegressorMixin):
                 f"`groups` must be a dictionary mapping group names to lists of "
                 f"cross-sections or the string 'cluster', got '{self.groups}'."
             )
-        if not isinstance(self.n_clusters, (int, np.integer)):
+        if not isinstance(self.n_clusters, numbers.Integral):
             raise TypeError("n_clusters must be an integer")
-        if not isinstance(self.min_overlap, (int, np.integer)):
+        if not isinstance(self.min_overlap, numbers.Integral):
             raise TypeError("min_overlap must be an integer")
         if not isinstance(self.cluster_on_relative_returns, (bool, np.bool_)):
             raise TypeError("cluster_on_relative_returns must be a boolean")
@@ -443,7 +445,8 @@ class HierarchicalRegression(BaseEstimator, RegressorMixin):
         if self.n_clusters > self.n_cids_:
             warnings.warn(
                 f"`n_clusters` ({self.n_clusters}) is larger than the number of "
-                f"training cross-sections ({self.n_cids_}). Falling back to a single cluster.",
+                f"training cross-sections ({self.n_cids_}). Falling back to a "
+                f"single cluster.",
                 UserWarning,
             )
             n_clusters = 1
@@ -714,8 +717,7 @@ def _validate_groups(
 ) -> Dict[str, List[str]]:
     if not isinstance(groups, dict):
         raise TypeError(
-            "groups must be a dictionary mapping group names to lists of "
-            "cross-sections"
+            "groups must be a dictionary mapping group names to lists of cross-sections"
         )
 
     # Each listed cid may belong to one group only
