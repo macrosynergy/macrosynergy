@@ -780,3 +780,5 @@ if __name__ == "__main__":
         group_lambda=0.1,
         global_lambda=0.1,
     ).fit(X_train, y_train)
+
+    preds = model.predict(X_train)
