@@ -43,23 +43,25 @@ class HierarchicalRegression(BaseEstimator, RegressorMixin):
         and group intercepts are only penalized when shrink_intercept is True. Has
         no effect when groups is None.
     scale_group_lambda : bool, default=False
-        Whether to divide group_lambda by the number of groups, so the group
-        penalty is a mean rather than a sum over groups. Has no effect when groups
-        is None. Default is False.
+        Whether to divide group_lambda by the number of groups, so the penalty is
+        invariant to the number of groups. Has no effect when groups is None.
+        Default is False.
     shrink_to_global : bool, default=True
-        Whether to fit global coefficients at the top of the hierarchy. Default is True.
+        Whether to fit global coefficients that the group coefficients, or the local
+        coefficients when groups is None, are shrunk towards. Default is True.
     n_clusters : int, default=2
         Number of groups to form when groups is "cluster".
     min_overlap : int, default=36
         Minimum number of dates two cross-sections must share for the correlation of
-        their returns to be estimated when groups is "cluster". Pairs with less
-        overlap are treated as uncorrelated. Default is 36.
+        their returns to be estimated when groups is "cluster". Pairs that don't meet
+        the requirement are treated as uncorrelated. Default is 36.
     cluster_on_relative_returns : bool, default=False
         Whether to cluster on returns relative to the cross-sectional mean of each
         date, rather than raw returns, when groups is "cluster". Default is False.
     shrink_intercept : bool, default=False
-        Whether to shrink the intercepts at the top of the hierarchy towards zero. Has
-        no effect when fit_intercept is False. Default is False.
+        Whether to also shrink towards zero the intercepts of the coefficients whose
+        slopes are shrunk towards zero. Has no effect when fit_intercept is False.
+        Default is False.
 
     Notes
     -----
@@ -76,12 +78,21 @@ class HierarchicalRegression(BaseEstimator, RegressorMixin):
     each country. This is low-bias but high-variance, since each model sees less data.
 
     A balance can be found between these three cases by balancing this bias-variance
-    trade-off. Introduction of bias to the country-by-country models
-    can lead to a potentially substantial reduction in variance. Mathematically, this
-    fit is found by minimizing the sum of squared residuals for each country, with a
-    term that penalizes deviation of country-specific coefficients from group
-    coefficients, which in turn penalizes deviation from global coefficients. The
-    global slopes are also penalized to prevent them from growing too large.
+    trade-off. This is done by placing priors along the hierarchy: country-specific
+    coefficients have a prior centred on the coefficients of their group, and group
+    coefficients have a prior centred on the global coefficients. The priors stop the
+    fit from being driven by each country's likelihood alone, introducing bias to the
+    country-by-country models in exchange for a reduction in variance. Each lambda
+    controls the variance of its prior: a larger lambda means a tighter prior and more
+    shrinkage. Group and global coefficients are separate priors, and which works
+    better depends on the dataset, so either level can be left out through groups and
+    shrink_to_global.
+
+    Mathematically, this fit is found by minimizing the sum of squared residuals for
+    each country, with a term that penalizes deviation of country-specific
+    coefficients from group coefficients, which in turn penalizes deviation from
+    global coefficients. The global slopes are also penalized to prevent them from
+    growing too large.
 
     The loss function is as follows:
 
@@ -104,12 +115,11 @@ class HierarchicalRegression(BaseEstimator, RegressorMixin):
     global coefficients, whose slopes are themselves shrunk towards 0.
 
     When shrink_to_global is False, no coefficients are shrunk towards global
-    coefficients. Instead, the top level of the hierarchy, the local coefficients or
-    the group coefficients when groups is provided, has its slopes shrunk towards 0.
+    coefficients. Instead, the slopes of the group coefficients, or of the local
+    coefficients when groups is None, are shrunk towards 0.
 
-    By default, intercepts at the top of the hierarchy are not shrunk towards 0.
-    This matches sklearn's Ridge behaviour. Setting shrink_intercept to True
-    shrinks them towards 0 as well.
+    By default, intercepts are not shrunk towards 0. This matches sklearn's Ridge
+    behaviour. Setting shrink_intercept to True shrinks them towards 0 as well.
 
     When groups="cluster", the training targets are pivoted to one time series
     per cross-section and the Pearson correlation :math:`\rho_{ij}` of each pair is
@@ -572,7 +582,11 @@ def _compute_sufficient_statistics(
         else np.asarray(sample_weight, dtype=float)
     )
 
-    # One stable sort makes each cross-section's rows a contiguous block
+    # Sort the rows once by cross-section, so each cross-section's rows form one
+    # contiguous block in memory. The loop below is then faster as it takes each block
+    # as a slice, a view with no copy, instead of a boolean mask, which scans all
+    # rows and copies the selected ones for every cross-section. The stable sort
+    # keeps each cross-section's rows in their original order.
     cid_codes = pd.Categorical(x.index.get_level_values(0), categories=cids).codes
     order = np.argsort(cid_codes, kind="stable")
     starts = np.searchsorted(cid_codes[order], np.arange(n_cids + 1))

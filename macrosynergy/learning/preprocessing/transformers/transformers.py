@@ -551,7 +551,9 @@ class ReturnClusterer(BaseEstimator, TransformerMixin):
         r"""
         Transformer that appends a categorical column holding the group of each
         cross-section. Groups are either given or learnt by clustering the
-        cross-sections on the correlations of their returns.
+        cross-sections on the correlations of their returns. It is designed for
+        libraries that handle categorical features natively, such as LightGBM, XGBoost,
+        and CatBoost.
 
         Parameters
         ----------
