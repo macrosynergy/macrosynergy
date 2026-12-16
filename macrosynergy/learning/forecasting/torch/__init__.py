@@ -15,6 +15,9 @@ from .losses import (
     PortfolioVariance,
     NegMeanVarianceUtility,
     NegSharpeRatio,
+    NegOmegaRatio,
+    NegSmoothOmegaRatio,
+    NegSmoothSharpeRatio,
 )
 from .modules import (
     LongShortModule,
@@ -34,6 +37,9 @@ __all__ = [
     "PortfolioVariance",
     "NegMeanVarianceUtility",
     "NegSharpeRatio",
+    "NegOmegaRatio",
+    "NegSmoothOmegaRatio",
+    "NegSmoothSharpeRatio",
     # modules
     "LongShortModule",
     "ConstrainedLongOnlyModule",

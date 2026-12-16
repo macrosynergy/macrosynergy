@@ -52,6 +52,9 @@ def __getattr__(name):
         "NegSharpeRatio",
         "LongShortModule",
         "ConstrainedLongOnlyModule",
+        "NegOmegaRatio",
+        "NegSmoothOmegaRatio",
+        "NegSmoothSharpeRatio",
     }
     _nn_names = {
         "MLPRegressor",
@@ -68,6 +71,9 @@ def __getattr__(name):
             NegSharpeRatio,
             LongShortModule,
             ConstrainedLongOnlyModule,
+            NegOmegaRatio,
+            NegSmoothOmegaRatio,
+            NegSmoothSharpeRatio,
             SwiGLU,
         )
         return locals()[name]
@@ -110,6 +116,9 @@ __all__ = [
     "PortfolioVariance",
     "NegMeanVarianceUtility",
     "NegSharpeRatio",
+    "NegOmegaRatio",
+    "NegSmoothOmegaRatio",
+    "NegSmoothSharpeRatio",
     "MLPRegressor",
     "LongShortModule",
     "ConstrainedLongOnlyModule",
