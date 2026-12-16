@@ -435,3 +435,194 @@ class NegSharpeRatio(PortfolioLoss):
             batch_importance = sample_weight.mean()
 
             return loss * batch_importance
+
+class NegOmegaRatio(PortfolioLoss):
+    """
+    PyTorch loss function to maximise the Omega ratio of a portfolio, or equivalently
+    minimise the negative Omega ratio.
+
+    Parameters
+    ----------
+    unbiased : bool, optional
+        Whether to use the unbiased estimator for variance. Default is True.
+    reg_concentration : float, optional
+        Regularization parameter for concentration penalty. Default is 0 (no penalty).
+    eps : float, optional
+        Small value to avoid division by zero. Default is 1e-8.
+    skip_validation : bool, optional
+        Whether to skip input validation checks for the `forward` method. Default is True.
+    apply_reg_sw : bool, optional
+        Whether to apply sample weights to the regularization term. Default is False.
+
+    Notes
+    -----
+    This loss function is designed for portfolio optimization tasks, meaning that it
+    expects the model to output quantities interpretable as portfolio weights or signals.
+
+    For simplicity, we leave out the risk free rate in the Omega ratio calculation.
+    """
+    def __init__(self, threshold = 0,unbiased=True, reg_concentration=0, eps=1e-8, skip_validation=True, apply_reg_sw=False):
+        super().__init__(reg_concentration = reg_concentration, skip_validation = skip_validation, apply_reg_sw = apply_reg_sw)
+
+        self.threshold = threshold
+        self.unbiased = unbiased
+        self.eps = eps
+
+    def _portfolio_loss(self, portfolio_returns, sample_weight):
+        """
+        Calculate loss.
+
+        Parameters
+        ----------
+        portfolio_returns : torch.Tensor
+            Portfolio returns. Dimension: (batch_size,)
+        sample_weight : torch.Tensor
+            Sample weights for each portfolio return. Dimension: (batch_size,)
+        """
+        if sample_weight is None:
+            numerator = torch.mean(torch.clamp(portfolio_returns - self.threshold, min=0))
+            denominator = torch.mean(torch.clamp(self.threshold - portfolio_returns, min=0))
+        else:
+            normalized_weight = sample_weight / sample_weight.sum()
+            numerator = torch.mean(normalized_weight * torch.clamp(portfolio_returns - self.threshold, min=0))
+            denominator = torch.mean(normalized_weight * torch.clamp(self.threshold - portfolio_returns, min=0))
+
+        omega_ratio = numerator / (denominator + self.eps)
+        loss = -omega_ratio
+
+        batch_importance = sample_weight.mean()
+
+        return loss * batch_importance
+
+class NegSmoothOmegaRatio(PortfolioLoss):
+    """
+    PyTorch loss function to maximise a smooth approximation of a portfolio Omega ratio,
+    or equivalently minimise the negative smooth Omega ratio.
+
+    Parameters
+    ----------
+    threshold : float, optional
+        Threshold for the Omega ratio calculation. Default is 0.
+    unbiased : bool, optional
+        Whether to use the unbiased estimator for variance. Default is True.
+    reg_concentration : float, optional
+        Regularization parameter for concentration penalty. Default is 0 (no penalty).
+    eps : float, optional
+        Small value to avoid division by zero. Default is 1e-8.
+    skip_validation : bool, optional
+        Whether to skip input validation checks for the `forward` method. Default is True.
+    apply_reg_sw : bool, optional
+        Whether to apply sample weights to the regularization term. Default is False.
+
+    Notes
+    -----
+    This loss function is designed for portfolio optimization tasks, meaning that it
+    expects the model to output quantities interpretable as portfolio weights or signals.
+
+    For simplicity, we leave out the risk free rate in the Omega ratio calculation.
+    """
+    def __init__(self, threshold = 0, unbiased=True, reg_concentration=0, eps=1e-8, skip_validation=True, apply_reg_sw=False):
+        super().__init__(reg_concentration = reg_concentration, skip_validation = skip_validation, apply_reg_sw = apply_reg_sw)
+
+        self.threshold = threshold
+        self.unbiased = unbiased
+        self.eps = eps
+
+    def _portfolio_loss(self, portfolio_returns, sample_weight):
+        """
+        Calculate loss.
+
+        Parameters
+        ----------
+        portfolio_returns : torch.Tensor
+            Portfolio returns. Dimension: (batch_size,)
+        sample_weight : torch.Tensor
+            Sample weights for each portfolio return. Dimension: (batch_size,)
+        """
+        if sample_weight is None:
+            gains = torch.mean(torch.nn.functional.softplus(portfolio_returns - self.threshold))
+            losses = torch.mean(torch.nn.functional.softplus(self.threshold - portfolio_returns))
+        else:
+            normalized_weight = sample_weight / sample_weight.sum()
+            gains = torch.mean(normalized_weight * torch.nn.functional.softplus(portfolio_returns - self.threshold))
+            losses = torch.mean(normalized_weight * torch.nn.functional.softplus(self.threshold - portfolio_returns))
+
+        omega_ratio = gains / (losses + self.eps)
+
+        loss = - torch.log(omega_ratio)
+
+        batch_importance = sample_weight.mean()
+
+        return loss * batch_importance
+        
+class NegSmoothSharpeRatio(PortfolioLoss):
+    """
+    PyTorch loss function to maximise a smooth approximation of a portfolio Sharpe ratio,
+    or equivalently minimise the negative smooth Sharpe ratio.
+
+    Parameters
+    ----------
+    unbiased : bool, optional
+        Whether to use the unbiased estimator for variance. Default is True.
+    reg_concentration : float, optional
+        Regularization parameter for concentration penalty. Default is 0 (no penalty).
+    eps : float, optional
+        Small value to avoid division by zero. Default is 1e-8.
+    skip_validation : bool, optional
+        Whether to skip input validation checks for the `forward` method. Default is True.
+    apply_reg_sw : bool, optional
+        Whether to apply sample weights to the regularization term. Default is False.
+
+    Notes
+    -----
+    This loss function is designed for portfolio optimization tasks, meaning that it
+    expects the model to output quantities interpretable as portfolio weights or signals.
+
+    For simplicity, we leave out the risk free rate in the Sharpe ratio calculation.
+    """
+    def __init__(self, unbiased=True, reg_concentration=0, eps=1e-8, skip_validation=True, apply_reg_sw=False):
+        super().__init__(reg_concentration = reg_concentration, skip_validation = skip_validation, apply_reg_sw = apply_reg_sw)
+        
+        self.unbiased = unbiased
+        self.eps = eps
+
+    def _portfolio_loss(self, portfolio_returns, sample_weight):
+        """
+        Calculate loss.
+
+        Parameters
+        ----------
+        portfolio_returns : torch.Tensor
+            Portfolio returns. Dimension: (batch_size,)
+        sample_weight : torch.Tensor
+            Sample weights for each portfolio return. Dimension: (batch_size,)
+        """
+        if sample_weight is None:
+            mean_return = torch.mean(portfolio_returns)
+            std_return = torch.std(portfolio_returns, unbiased=self.unbiased)
+
+            sharpe_ratio = mean_return / (std_return + self.eps)
+
+            loss = - torch.log(nn.functional.softplus(sharpe_ratio))
+
+            return loss
+        else:
+            normalized_weight = sample_weight / sample_weight.sum()
+            mean = self._weighted_mean(
+                x = portfolio_returns,
+                normalized_weight = normalized_weight
+            )
+            variance = self._weighted_variance(
+                x = portfolio_returns,
+                normalized_weight = normalized_weight,
+                unbiased = self.unbiased
+            )
+            std = torch.sqrt(variance)
+
+            sharpe_ratio = mean / (std + self.eps)
+
+            loss = - torch.log(nn.functional.softplus(sharpe_ratio))
+
+            batch_importance = sample_weight.mean()
+
+            return loss * batch_importance

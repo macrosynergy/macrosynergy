@@ -92,6 +92,9 @@ def __getattr__(name):
         "LongShortModule",
         "ConstrainedLongOnlyModule",
         "SwiGLU",
+        "NegOmegaRatio",
+        "NegSmoothOmegaRatio",
+        "NegSmoothSharpeRatio",
     }
     if name in _torch_names:
         from .forecasting import __getattr__ as _fget
@@ -189,6 +192,9 @@ __all__ = [
     "PortfolioVariance",
     "NegMeanVarianceUtility",
     "NegSharpeRatio",
+    "NegOmegaRatio",
+    "NegSmoothOmegaRatio",
+    "NegSmoothSharpeRatio",
     "LongShortModule",
     "ConstrainedLongOnlyModule",
     "SwiGLU",

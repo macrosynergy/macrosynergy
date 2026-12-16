@@ -11,6 +11,9 @@ from .portfolio_losses import (
     NegMeanVarianceUtility,
     NegMeanPortfolioReturn,
     PortfolioVariance,
+    NegOmegaRatio,
+    NegSmoothOmegaRatio,
+    NegSmoothSharpeRatio,
 )
 __all__ = [
     "MultiOutputSharpe",
@@ -19,4 +22,7 @@ __all__ = [
     "NegMeanVarianceUtility",
     "NegMeanPortfolioReturn",
     "PortfolioVariance",
+    "NegOmegaRatio",
+    "NegSmoothOmegaRatio",
+    "NegSmoothSharpeRatio",
 ]
