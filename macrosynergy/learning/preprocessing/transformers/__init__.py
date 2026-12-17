@@ -1,7 +1,7 @@
+from .clustering import ReturnClusterer
 from .transformers import (
     ZnScoreAverager,
     PanelPCA,
-    ReturnClusterer,
 )
 
 __all__ = [
