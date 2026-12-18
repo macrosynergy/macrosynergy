@@ -3,11 +3,11 @@ Scikit-learn compatible performance metrics for model evaluation.
 """
 
 import inspect
+
 import numpy as np
 import pandas as pd
 import scipy.stats as stats
-
-from macrosynergy.learning.random_effects import RandomEffects
+from scipy.special import ndtr
 
 from sklearn.metrics import accuracy_score, balanced_accuracy_score, matthews_corrcoef
 
@@ -308,6 +308,10 @@ def panel_significance_probability(
     period-specific random effects model is estimated, with a Wald test performed on the
     concerned coefficient. Since the test requires a panel structure, the inputs are
     required to be pd.Series, multi-indexed by cross-section and real date.
+
+    The model regresses `y_pred` on `y_true` with random effects by real date and no
+    intercept, as `RandomEffects(fit_intercept=False)` does, but in closed form. It
+    returns 0 if `y_pred` contains NaNs, and NaN if the model cannot be estimated.
     """
     # Checks
     # y_true
@@ -315,9 +319,9 @@ def panel_significance_probability(
         raise TypeError("y_true must be a pd.Series")
     if not y_true.index.nlevels == 2:
         raise ValueError("y_true must be multi-indexed with two levels")
-    if not y_true.index.get_level_values(0).dtype == "object":
+    if not y_true.index.levels[0].dtype == "object":
         raise ValueError("y_true outer index must be strings")
-    if not y_true.index.get_level_values(1).dtype == "datetime64[ns]":
+    if not y_true.index.levels[1].dtype == "datetime64[ns]":
         raise ValueError("y_true inner index must be datetime")
 
     # y_pred
@@ -328,25 +332,38 @@ def panel_significance_probability(
             raise ValueError(
                 "y_pred must be 1-dimensional for 'panel_significance_probability'"
             )
-        y_pred = pd.Series(y_pred, index=y_true.index)
-    if not y_pred.index.nlevels == 2:
-        raise ValueError("y_pred must be multi-indexed with two levels")
-    if not y_pred.index.get_level_values(0).dtype == "object":
-        raise ValueError("y_pred outer index must be strings")
-    if not y_pred.index.get_level_values(1).dtype == "datetime64[ns]":
-        raise ValueError("y_pred inner index must be datetime")
-    if len(y_true) != len(y_pred):
-        raise ValueError("y_true and y_pred must have the same length")
-    if not y_true.index.equals(y_pred.index):
-        raise ValueError("y_true and y_pred must have the same index")
-    if y_pred.isnull().values.any():
+        if len(y_true) != len(y_pred):
+            raise ValueError("y_true and y_pred must have the same length")
+        pred_index = y_true.index
+    else:
+        if not y_pred.index.nlevels == 2:
+            raise ValueError("y_pred must be multi-indexed with two levels")
+        if not y_pred.index.levels[0].dtype == "object":
+            raise ValueError("y_pred outer index must be strings")
+        if not y_pred.index.levels[1].dtype == "datetime64[ns]":
+            raise ValueError("y_pred inner index must be datetime")
+        if len(y_true) != len(y_pred):
+            raise ValueError("y_true and y_pred must have the same length")
+        if not y_true.index.equals(y_pred.index):
+            raise ValueError("y_true and y_pred must have the same index")
+        pred_index = y_pred.index
+
+    y_pred = np.asarray(y_pred, dtype=np.float64)
+    if np.isnan(y_pred).any():
         return 0
 
-    re = RandomEffects(fit_intercept=False).fit(y_true, y_pred)
-    pval = re.pvals.to_numpy().item()
+    for index in (y_true.index, pred_index):
+        if "real_date" not in index.names:
+            raise ValueError("Group column 'real_date' not found in index.")
 
-    return 1 - pval
+    level = y_true.index.names.index("real_date")
+    _, period = np.unique(y_true.index.codes[level], return_inverse=True)
 
+    sig = _period_random_effects_significance(
+        x=y_true.to_numpy(dtype=np.float64), y=y_pred, period=period
+    )
+
+    return sig
 
 def sharpe_ratio(
     y_true,
@@ -751,6 +768,85 @@ def _check_metric_params(
         raise ValueError(
             "Invalid type. Options are 'panel', 'cross_section' and 'time_periods'"
         )
+
+def _period_random_effects_significance(x, y, period):
+    """
+    Return one minus the two-sided p-value for the slope in a random effects model.
+
+    The model is `y = b * x + a_t + e`, where `a_t` is a random effect shared
+    by all observations in period `t` and `e` is the idiosyncratic error.
+    This is the single-regressor case of RandomEffects(fit_intercept=False).
+    Each regression uses the closed-form slope `(x @ y) / (x @ x)`.
+
+    Parameters
+    ----------
+    x : np.ndarray of shape (n_samples,)
+        Regressor.
+    y : np.ndarray of shape (n_samples,)
+        Dependent variable.
+    period : np.ndarray of shape (n_samples,)
+        Integer period labels from 0 to n_periods - 1, with every label present.
+
+    Returns
+    -------
+    float
+        One minus the p-value of the two-sided z-test for `b = 0`, or NaN
+        if there are insufficient degrees of freedom or the test is undefined.
+    """
+    n = x.shape[0]
+    counts = np.bincount(period).astype(np.float64)
+    n_periods = counts.shape[0]
+
+    # Demeaning costs one degree of freedom per period. Each regression
+    # estimates one slope and no intercept.
+    within_df = n - n_periods - 1
+    between_df = n_periods - 1
+
+    if within_df <= 0 or between_df <= 0:
+        return np.nan
+
+    x_mean = np.bincount(period, x) / counts
+    y_mean = np.bincount(period, y) / counts
+
+    with np.errstate(divide="ignore", invalid="ignore"):
+        # 1. Within regression
+        x_within = x - x_mean[period]
+        y_within = y - y_mean[period]
+
+        within_slope = (x_within @ y_within) / (x_within @ x_within)
+        within_resid = y_within - within_slope * x_within
+        sigma2_e = (within_resid @ within_resid) / within_df
+
+        # 2. Between regression
+        between_slope = (x_mean @ y_mean) / (x_mean @ x_mean)
+        between_resid = y_mean - x_mean * between_slope
+        between_var = (between_resid @ between_resid) / between_df
+
+        # A period mean still contains idiosyncratic noise with variance.
+        harmonic_mean_count = n_periods / (1.0 / counts).sum()
+        sigma2_a = max(0.0, between_var - sigma2_e / harmonic_mean_count)
+
+        # 3. Calculate quasi-demeaning parameter
+        total_var = counts * sigma2_a + sigma2_e
+        theta = np.where(total_var > 0, 1.0 - np.sqrt(sigma2_e / total_var), 0.0)
+
+        # 4. Transform the observation
+        x_star = x - (theta * x_mean)[period]
+        y_star = y - (theta * y_mean)[period]
+
+        # 5. Fit the final slope on the transformed observations.
+        sxx = x_star @ x_star
+        slope = (x_star @ y_star) / sxx
+        resid = y_star - slope * x_star
+
+        # 6. Estimate the coefficient standard error
+        std_error = np.sqrt((resid @ resid) / n / sxx)
+
+        # 7. Statistical inference
+        z_stat = slope / std_error
+        p_value = 2 * (1 - ndtr(np.abs(z_stat)))
+
+    return float(1 - p_value)
 
 
 if __name__ == "__main__":

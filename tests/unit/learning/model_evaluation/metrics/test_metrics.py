@@ -1,6 +1,7 @@
 import numpy as np
 import pandas as pd
 import unittest
+import warnings
 import scipy.stats as stats
 
 from sklearn.metrics import (
@@ -11,6 +12,7 @@ from sklearn.metrics import (
     mean_absolute_percentage_error,
 )
 from macrosynergy.learning import (
+    RandomEffects,
     panel_significance_probability,
     regression_accuracy,
     regression_balanced_accuracy,
@@ -1206,6 +1208,90 @@ class TestMetrics(unittest.TestCase):
             expected_result,
             "create_panel_metric should return the same value as the metric function passed as argument, when applied over time periods",
         )
+
+
+class TestPanelSignificanceProbability(unittest.TestCase):
+    """
+    Compares panel_significance_probability with the RandomEffects model it
+    computes in closed form
+    """
+
+    @staticmethod
+    def panel(n_cids, n_dates, seed=0, signal=0.3):
+        rng = np.random.default_rng(seed)
+
+        cids = [f"C{i:02d}" for i in range(n_cids)]
+        dates = pd.date_range("2000-01-03", periods=n_dates, freq="B")
+        index = pd.MultiIndex.from_product([cids, dates], names=["cid", "real_date"])
+
+        y_true = pd.Series(rng.standard_normal(len(index)), index=index)
+        y_pred = signal * y_true.to_numpy() + rng.standard_normal(len(index))
+
+        return y_true, y_pred
+
+    @staticmethod
+    def reference(y_true, y_pred):
+        y_pred = pd.Series(np.asarray(y_pred, dtype=float), index=y_true.index)
+        re = RandomEffects(fit_intercept=False).fit(y_true, y_pred)
+        return 1 - re.pvals.to_numpy().item()
+
+    def assert_matches_reference(self, y_true, y_pred):
+        np.testing.assert_allclose(
+            panel_significance_probability(y_true, y_pred),
+            self.reference(y_true, y_pred),
+            rtol=0,
+            atol=1e-12,
+        )
+
+    def test_matches_random_effects(self):
+        rng = np.random.default_rng(1)
+        for seed in range(60):
+            n_cids, n_dates = int(rng.integers(2, 25)), int(rng.integers(3, 80))
+            y_true, y_pred = self.panel(n_cids, n_dates, seed=seed)
+
+            with self.subTest(case="balanced", seed=seed):
+                self.assert_matches_reference(y_true, y_pred)
+            with self.subTest(case="Series predictions", seed=seed):
+                self.assert_matches_reference(
+                    y_true, pd.Series(y_pred, index=y_true.index)
+                )
+
+            n_keep = max(n_dates + 3, int(len(y_true) * rng.uniform(0.5, 1)))
+            keep = np.sort(rng.choice(len(y_true), size=n_keep, replace=False))
+            with self.subTest(case="unbalanced subset", seed=seed):
+                self.assert_matches_reference(y_true.iloc[keep], y_pred[keep])
+
+            order = rng.permutation(len(y_true))
+            with self.subTest(case="shuffled rows", seed=seed):
+                self.assert_matches_reference(y_true.iloc[order], y_pred[order])
+
+    def test_small_panels_match_random_effects(self):
+        for n_cids, n_dates in [(20, 2), (2, 2), (2, 3)]:
+            with self.subTest(n_cids=n_cids, n_dates=n_dates):
+                self.assert_matches_reference(*self.panel(n_cids, n_dates))
+
+    def test_nan_predictions_give_zero(self):
+        y_true, y_pred = self.panel(20, 12)
+        y_pred[3] = np.nan
+        result = panel_significance_probability(y_true, y_pred)
+        self.assertEqual(result, 0)
+        self.assertIsInstance(result, int)
+
+    def test_constant_predictions_give_nan(self):
+        y_true, _ = self.panel(20, 12)
+        self.assertTrue(
+            np.isnan(panel_significance_probability(y_true, np.full(len(y_true), 0.5)))
+        )
+
+    def test_predictions_constant_within_dates(self):
+        y_true, _ = self.panel(20, 12)
+        date_effects = np.random.default_rng(2).standard_normal(12)
+        y_pred = date_effects[y_true.index.codes[1]]
+        self.assertAlmostEqual(panel_significance_probability(y_true, y_pred), 0, delta=1e-12)
+
+    def test_perfect_predictions_give_one(self):
+        y_true, _ = self.panel(20, 12)
+        self.assertEqual(panel_significance_probability(y_true, 2 * y_true.to_numpy()), 1.0)
 
 
 if __name__ == "__main__":
