@@ -651,11 +651,9 @@ class TestErrors:
         [
             (lambda: _ls(_W), {"leg": "middle"}, "`leg`"),
             (lambda: PortfolioAnalyser(_W.abs(), "W"), {"leg": "long"}, "long_short"),
-            (
-                lambda: _ls(_W, benchmark=_W.abs()),
-                {"leg": "short", "active": True},
-                "standalone",
-            ),
+            # A long/short book has no active statistics, whatever the leg: see
+            # test_analyse_beta.py for the gating.
+            (lambda: _ls(_W), {"leg": "short", "active": True}, "benchmark is cash"),
         ],
     )
     def test_leg(self, analyser, call, match):

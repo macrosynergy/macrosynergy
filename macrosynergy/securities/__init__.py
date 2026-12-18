@@ -1,5 +1,8 @@
 ﻿from .analyse import (
     ACTIVE_WEIGHT_STATS,
+    BETA_ADDITIVE_STATS,
+    BETA_RETURN_STATS,
+    BETA_STATS,
     BRINSON_STATS,
     LONG_SHORT_WEIGHT_STATS,
     STANDALONE_WEIGHT_STATS,
@@ -13,6 +16,9 @@ from .misc import rescale_to_anchor
 
 __all__ = [
     "ACTIVE_WEIGHT_STATS",
+    "BETA_ADDITIVE_STATS",
+    "BETA_RETURN_STATS",
+    "BETA_STATS",
     "BRINSON_STATS",
     "LONG_SHORT_WEIGHT_STATS",
     "STANDALONE_WEIGHT_STATS",

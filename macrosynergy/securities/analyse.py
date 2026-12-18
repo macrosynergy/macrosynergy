@@ -2,12 +2,13 @@
 Diagnostics for a portfolio of single securities: size, concentration, turnover and
 return attribution, measured for the portfolio as a whole, for user-defined subgroups
 of securities, and - where a benchmark is supplied - for the active position against
-that benchmark.
+that benchmark. A long/short book is measured against cash instead, with market beta
+statistics per leg in place of the active analysis.
 """
 
 import logging
 import numbers
-from typing import Dict, Iterable, List, Optional, Tuple, Union
+from typing import Callable, Dict, Iterable, List, Optional, Tuple, Union
 
 import numpy as np
 import pandas as pd
@@ -19,6 +20,8 @@ from macrosynergy.securities.index import (
     _apply_weight_drift,
     _assign_period_labels,
     _build_reconstitution_membership,
+    _cash_return_path,
+    _checked_drift_returns,
 )
 from macrosynergy.securities.validate import (
     PortfolioInputError,
@@ -35,9 +38,26 @@ LEGS: Tuple[str, ...] = ("total", "long", "short")
 #: Accepted values of ``missing_return``.
 MISSING_RETURN_POLICIES: Tuple[str, ...] = ("raise", "zero")
 
-# Net exposure deviating from one by more than this makes the 0% cash return the drift
-# assumes, when no ``r_cash`` is supplied, material enough to warn about.
-_CASH_WARN_THRESHOLD: float = 0.2
+# Every threshold and tolerance of the module, in one place.
+_THRESHOLDS: Dict[str, float] = {
+    # Net exposure deviating from one by more than this makes the 0% cash return the
+    # drift assumes, when no ``r_cash`` is supplied, material enough to warn about.
+    "cash_warn": 0.2,
+    # Gross exposure above which the weights are more likely to be percentage points
+    # than fractions. A long/short book can run well above 1, hence the generosity.
+    "pct_weight": 5.0,
+    # Cross-sectional dispersion, relative to a weight vector's own magnitude, below
+    # which the vector counts as flat and carries no correlation.
+    "flat_vector_tol": 1e-12,
+    # Leg coverage below which fallback betas are material enough to warn about.
+    "beta_coverage_warn": 0.9,
+    # Ex-post sample length below which the regressions are too noisy to read unwarned.
+    "min_ex_post_obs": 60,
+    # Relative tolerance of the internal identities checked by `_check_identity`.
+    "identity_tol": 1e-9,
+    # Median spacing, in calendar days, above which a calendar is not daily.
+    "daily_max_median_gap_days": 3.0,
+}
 
 
 #: Statistics reported for a standalone portfolio, i.e. ``active=False``.
@@ -121,6 +141,59 @@ WEIGHT_STAT_LABELS.update(
     }
 )
 
+#: Statistics reported by :meth:`PortfolioAnalyser.beta_stats`, holdings-based and per
+#: date. The ``_long``/``_short`` columns follow the leg convention of
+#: :meth:`PortfolioAnalyser.weight_stats`; see the class Conventions for definitions.
+BETA_STATS: List[str] = [
+    "beta_long",
+    "beta_short",
+    "beta_adj_long",
+    "beta_adj_short",
+    "beta_net",
+    "beta_gross",
+    "beta_ratio",
+    "beta_coverage_long",
+    "beta_coverage_short",
+]
+
+#: Columns of :data:`BETA_STATS` that sum across subgroups to the whole book.
+BETA_ADDITIVE_STATS: List[str] = [
+    "beta_adj_long",
+    "beta_adj_short",
+    "beta_net",
+    "beta_gross",
+]
+
+#: Statistics reported by :meth:`PortfolioAnalyser.beta_stats_returns`, ex post from
+#: regressions of the legs' excess returns on the market's.
+BETA_RETURN_STATS: List[str] = [
+    "n_obs",
+    "beta_long",
+    "beta_short",
+    "beta_total",
+    "alpha_long",
+    "alpha_short",
+    "alpha_total",
+    "r2_total",
+    "se_beta_total",
+    "hedge_ratio",
+    "beta_net_ex_ante",
+]
+
+WEIGHT_STAT_LABELS.update(
+    {
+        "beta_long": "Average beta, long leg",
+        "beta_short": "Average beta, short leg",
+        "beta_adj_long": "Beta-adjusted exposure, long leg",  # NAV units
+        "beta_adj_short": "Beta-adjusted exposure, short leg",  # negative
+        "beta_net": "Net beta exposure",
+        "beta_gross": "Gross beta exposure",
+        "beta_ratio": "Long/short beta exposure ratio",
+        "beta_coverage_long": "Beta coverage, long leg",  # share not on the fallback
+        "beta_coverage_short": "Beta coverage, short leg",
+    }
+)
+
 #: Statistics reported by :meth:`PortfolioAnalyser.brinson_attribution`.
 BRINSON_STATS: List[str] = ["allocation", "selection"]
 
@@ -146,14 +219,6 @@ _REBALANCINGS_PER_YEAR: Dict[str, float] = {
     "Q": 4.0,
     "Y": 1.0,
 }
-
-# Gross exposure above which the weights are more likely to be percentage points than
-# fractions. A long/short book can run well above 1, hence the generous threshold.
-_PCT_WEIGHT_THRESHOLD: float = 5.0
-
-# Cross-sectional dispersion, relative to a weight vector's own magnitude, below which
-# the vector counts as flat and carries no correlation.
-_FLAT_VECTOR_TOL: float = 1e-12
 
 
 def _stat_xcat(xcat_prefix: str, stat: str) -> str:
@@ -816,6 +881,7 @@ def _masked_rowwise_corr(
     """
     mask = ((np.abs(cur) > eps) | (np.abs(prev) > eps)).astype(float)
     n_relevant = mask.sum(axis=1)
+    tol = _THRESHOLDS["flat_vector_tol"]
     with np.errstate(invalid="ignore", divide="ignore"):
         # Deviations from the masked cross-sectional mean; the mask zeroes out every
         # irrelevant security so it contributes to neither moment.
@@ -831,8 +897,8 @@ def _masked_rowwise_corr(
         # magnitude rather than against zero, so that rounding in the weights cannot
         # leave a flat vector looking dispersed and hand back an arbitrary reading.
         varies = (
-            spread_c > _FLAT_VECTOR_TOL * np.sqrt(((cur * mask) ** 2).sum(axis=1))
-        ) & (spread_p > _FLAT_VECTOR_TOL * np.sqrt(((prev * mask) ** 2).sum(axis=1)))
+            spread_c > tol * np.sqrt(((cur * mask) ** 2).sum(axis=1))
+        ) & (spread_p > tol * np.sqrt(((prev * mask) ** 2).sum(axis=1)))
         corr = (dev_c * dev_p).sum(axis=1) / (spread_c * spread_p)
     return np.where(varies & (n_relevant > 1), corr, np.nan)
 
@@ -1038,26 +1104,30 @@ def _long_short_block(
     return stats
 
 
-def _leg_view(stats: pd.DataFrame, leg: str) -> pd.DataFrame:
+def _leg_view(
+    stats: pd.DataFrame, leg: str, base: List[str] = STANDALONE_WEIGHT_STATS
+) -> pd.DataFrame:
     """
-    One leg of a long/short book under the long-only statistic names: the ``_long``
+    One leg of a long/short book under the leg-neutral statistic names: the ``_long``
     or ``_short`` columns of ``stats`` with the suffix removed.
 
     Parameters
     ----------
     stats : pd.DataFrame
-        Output of :func:`_long_short_block`, possibly with "real_date" and "group"
-        columns.
+        Output of :func:`_long_short_block` or of the beta statistics, possibly with
+        "real_date" and "group" columns.
     leg : str
         "long" or "short".
+    base : list of str, default STANDALONE_WEIGHT_STATS
+        Leg-neutral names of the statistics to select.
 
     Returns
     -------
     pd.DataFrame
-        The same rows, with the columns of :data:`STANDALONE_WEIGHT_STATS`.
+        The same rows, with the columns of ``base``.
     """
     keys = [c for c in ("real_date", "group") if c in stats.columns]
-    names = {f"{stat}_{leg}": stat for stat in STANDALONE_WEIGHT_STATS}
+    names = {f"{stat}_{leg}": stat for stat in base}
     return stats[keys + list(names)].rename(columns=names)
 
 
@@ -1199,6 +1269,199 @@ def _resolve_book_type(values: np.ndarray, book_type: str, eps: float) -> str:
     return book_type
 
 
+def _read_betas(betas: pd.DataFrame) -> pd.DataFrame:
+    """
+    Read supplied ``betas`` (long or wide, dates x cids) as a wide float matrix.
+
+    Raises
+    ------
+    PortfolioInputError
+        If the betas hold an infinite value (NaN marks a missing beta), or, through
+        :func:`_as_wide`, repeat or misorder dates.
+    ValueError
+        If the frame cannot be read as dates x securities.
+    """
+    wide = _as_wide(betas, "betas")
+    if np.isinf(wide.to_numpy()).any():
+        raise PortfolioInputError(
+            "`betas` holds infinite values; leave a beta NaN where none is known."
+        )
+    return wide
+
+
+def _assert_daily(index: pd.DatetimeIndex, name: str) -> None:
+    """
+    Raise :class:`PortfolioInputError` unless ``index`` is a daily calendar.
+
+    Beta statistics read each return on its own date and annualise with 252
+    observations a year, so a weekly or monthly calendar would mislabel both.
+    """
+    if len(index) < 2:
+        return
+    gap = float(np.median(np.diff(index.asi8))) / 86_400e9
+    if gap > _THRESHOLDS["daily_max_median_gap_days"]:
+        raise PortfolioInputError(
+            f"Beta statistics need daily data, but the dates of `{name}` lie a median "
+            f"of {gap:g} days apart. Pass daily data."
+        )
+
+
+def _asof(frame: pd.DataFrame, dates: pd.DatetimeIndex, strict: bool) -> pd.DataFrame:
+    """
+    Row of ``frame`` in force at each of ``dates``: the last one dated strictly before
+    it (``strict=True``) or on or before it (``strict=False``); NaN if there is none.
+    Never a row dated after.
+    """
+    out = np.full((len(dates), frame.shape[1]), np.nan)
+    if len(frame):
+        pos = frame.index.searchsorted(dates, side="left" if strict else "right") - 1
+        found = pos >= 0
+        out[found] = frame.to_numpy(dtype=float)[pos[found]]
+    return pd.DataFrame(out, index=dates, columns=frame.columns)
+
+
+def _beta_block(
+    w: np.ndarray, beta: np.ndarray, covered: np.ndarray, eps: float
+) -> Dict[str, np.ndarray]:
+    """
+    Holdings-based beta statistics of one set of securities, one reading per row.
+
+    The legs are split at zero rather than at ``eps``, so that they add up to the book
+    exactly however small a position; ``eps`` only decides when a leg counts as
+    empty, which leaves its averages, ratio and coverage NaN. The exposures are then
+    zero, a real reading, which keeps them additive across subgroups.
+
+    Parameters
+    ----------
+    w : np.ndarray
+        Weights as fractions of NAV (dates x securities), zero where not held.
+    beta : np.ndarray
+        Beta of each security in force on each date, the fallback included.
+    covered : np.ndarray
+        1.0 where the beta was supplied or estimated, 0.0 where it is the fallback.
+    eps : float
+        Leg size below which a leg is empty.
+    """
+    long, short = np.maximum(w, 0.0), np.minimum(w, 0.0)
+    size_l, size_s = long.sum(axis=1), -short.sum(axis=1)
+    adj_l, adj_s = (long * beta).sum(axis=1), (short * beta).sum(axis=1)
+    has_l, has_s = size_l >= eps, size_s >= eps
+
+    def ratio(num: np.ndarray, den: np.ndarray, ok: np.ndarray) -> np.ndarray:
+        return np.where(ok, num / np.where(ok, den, 1.0), np.nan)
+
+    return {
+        "beta_long": ratio(adj_l, size_l, has_l),
+        "beta_short": ratio(-adj_s, size_s, has_s),
+        "beta_adj_long": adj_l,
+        "beta_adj_short": adj_s,
+        "beta_net": adj_l + adj_s,
+        "beta_gross": adj_l - adj_s,
+        "beta_ratio": ratio(adj_l, np.abs(adj_s), has_s & (np.abs(adj_s) >= eps)),
+        "beta_coverage_long": ratio((long * covered).sum(axis=1), size_l, has_l),
+        "beta_coverage_short": ratio((-short * covered).sum(axis=1), size_s, has_s),
+    }
+
+
+def _held_weights(
+    weights: pd.DataFrame,
+    trade_dates: pd.DatetimeIndex,
+    returns: pd.DataFrame,
+    r_cash: Optional[Union[float, pd.Series]],
+    eps: float,
+    missing_return: str,
+) -> pd.DataFrame:
+    """
+    The weights held on each date, the row dated ``t`` being the book that earns the
+    return dated ``t``.
+
+    The book set on each trade date is held buy and hold on NAV until the next one -
+    the engine of :func:`_nav_drift`, but with every row kept and each row reflecting
+    returns only through the day before it.
+
+    Returns
+    -------
+    pd.DataFrame
+        Indexed by every date of ``weights`` from the first trade date on.
+    """
+    gap = trade_dates.searchsorted(weights.index, side="right") - 1
+    rows = weights.index[gap >= 0]
+    return _apply_weight_drift(
+        weights.loc[rows].fillna(0.0),
+        returns.reindex(index=rows, columns=weights.columns) / 100.0,
+        gap[gap >= 0],
+        nav_basis=True,
+        r_cash=r_cash,
+        eps=eps,
+        missing_return=missing_return,
+        lag_returns=True,
+    )
+
+
+def _window(series: pd.Series, window: Optional[int]):
+    """
+    Rolling window of ``window`` rows needing ``window // 2`` observations, or an
+    expanding one needing three when ``window`` is None (its last row is the whole
+    sample).
+    """
+    if window is None:
+        return series.expanding(min_periods=3)
+    return series.rolling(window, min_periods=window // 2)
+
+
+def _ols_on_market(
+    y: pd.DataFrame, m: pd.Series, window: Optional[int]
+) -> pd.DataFrame:
+    """
+    OLS with an intercept of each column of ``y`` ("long", "short", "total") on
+    ``m``, from rolling or expanding moments; see :func:`_window`.
+
+    ``beta = cov(y, m) / var(m)`` and ``alpha = mean(y) - beta * mean(m)`` per period.
+    For "total" also ``R2 = corr(y, m) ** 2`` and the plain OLS standard error of the
+    slope, ``sqrt((1 - R2) var(y) / ((n - 2) var(m)))``, which assumes uncorrelated
+    residuals and is not autocorrelation-robust.
+    """
+    var_m = _window(m, window).var()
+    var_m = var_m.where(var_m > 0.0)
+    mean_m = _window(m, window).mean()
+    n = _window(m, window).count()
+
+    out = pd.DataFrame({"n_obs": n}, index=m.index)
+    for leg in ("long", "short", "total"):
+        beta = _window(y[leg], window).cov(m) / var_m
+        out[f"beta_{leg}"] = beta
+        out[f"alpha_{leg}"] = _window(y[leg], window).mean() - beta * mean_m
+    r2 = _window(y["total"], window).corr(m) ** 2
+    out["r2_total"] = r2
+    with np.errstate(invalid="ignore", divide="ignore"):
+        out["se_beta_total"] = np.sqrt(
+            (1.0 - r2) * _window(y["total"], window).var() / ((n - 2.0) * var_m)
+        )
+    return out
+
+
+def _check_identity(
+    lhs, rhs, what: str, tol: float = _THRESHOLDS["identity_tol"]
+) -> None:
+    """
+    Raise ``AssertionError`` if ``lhs`` and ``rhs`` differ anywhere by more than
+    ``tol`` relative to ``max(1, |lhs|, |rhs|)``, or are NaN in different places.
+    These identities hold by construction; a failure is a bug, not an input problem.
+    """
+    lhs, rhs = np.asarray(lhs, dtype=float), np.asarray(rhs, dtype=float)
+    with np.errstate(invalid="ignore"):
+        gap = np.abs(lhs - rhs)
+        scale = np.maximum(1.0, np.maximum(np.abs(lhs), np.abs(rhs)))
+        bad = (gap > tol * scale) | (np.isnan(lhs) != np.isnan(rhs))
+    if bad.any():
+        finite = gap[bad & np.isfinite(gap)]
+        raise AssertionError(
+            f"PortfolioAnalyser identity violated: {what} (largest gap "
+            f"{finite.max() if finite.size else np.nan:.3g}). This is a bug; please "
+            "report it."
+        )
+
+
 class PortfolioAnalyser:
     """
     Weight and return diagnostics for a portfolio of single securities.
@@ -1210,6 +1473,9 @@ class PortfolioAnalyser:
       measured on the subgroup's own columns of the portfolio weight matrix;
     - the active position against ``benchmark``, selected with ``active=True``, which
       applies the same measurements to the portfolio's weights net of the benchmark's.
+      Long-only books only: a long/short book is measured against cash, with
+      :meth:`beta_stats` and :meth:`beta_stats_returns` in place of the active
+      analysis.
 
     Which statistics aggregate across subgroups, and which are daily rather than
     per-rebalancing readings, is set out in :meth:`weight_stats`.
@@ -1237,7 +1503,13 @@ class PortfolioAnalyser:
     benchmark : pd.DataFrame or QuantamentalDataFrame, optional
         Benchmark weights in the same format and units as ``weights``. Required for
         any ``active=True`` call. Portfolio and benchmark are aligned on the union of
-        their securities and the intersection of their dates.
+        their securities and the intersection of their dates. A long/short book has
+        no active analysis - its performance benchmark is cash - and uses
+        ``benchmark`` only as the market its betas are measured against: the
+        benchmark's daily return, ``sum(b r) / sum(b)``, the row dated ``t`` being the
+        benchmark held on ``t`` (e.g. the output of
+        :func:`macrosynergy.securities.index.compute_daily_weights`). ``returns`` must
+        then cover every benchmark member.
     returns : pd.DataFrame or QuantamentalDataFrame, optional
         Single-security returns in the same format as ``weights``, in percentage
         points as JPMaQS return categories are. Required by :meth:`attribution`, whose
@@ -1273,17 +1545,36 @@ class PortfolioAnalyser:
         leaves a ratio NaN. It only classifies and never changes a weight.
     missing_return : str, default "raise"
         What a missing return of a held security means when the book is drifted
-        between rebalancings: "raise" an error, or "zero", i.e. a 0% return.
+        between rebalancings, or its leg returns are formed in
+        :meth:`beta_stats_returns`: "raise" an error, or "zero", i.e. a 0% return.
+    betas : pd.DataFrame or QuantamentalDataFrame, optional
+        Per-security betas known as of each date, long or wide like ``weights``. A
+        beta dated on or before a weight date applies to it; one dated after never
+        does. The preferred source of betas for :meth:`beta_stats`.
+    beta_fn : callable, optional
+        Alternative to ``betas``: ``beta_fn(excess_returns, excess_market)`` returns
+        one beta per security as a pd.Series indexed by cid, NaN where it has none.
+        It is called on each trade date with the daily history dated strictly before
+        it - every security's and the benchmark's return less ``r_cash``, in
+        percentage points, from the first return up to the day before the trade -
+        and its betas apply from that trade date until the next. :meth:`ols_beta`
+        builds one. Needs ``returns`` and ``benchmark``; history before ``start`` is
+        used, nothing after ``end``.
+    beta_fallback : float, default 1.0
+        Beta of a security for which ``betas`` or ``beta_fn`` give none. Reported
+        through ``beta_coverage_long`` and ``beta_coverage_short``.
 
     Raises
     ------
     TypeError
-        If ``groups`` is neither a mapping nor a pandas Series.
+        If ``groups`` is neither a mapping nor a pandas Series, or ``beta_fn`` is not
+        callable.
     PortfolioInputError
         A subclass of ``ValueError``: a short position with
-        ``book_type="long_only"``, an infinite weight, a repeated date or security or
-        dates out of order in a wide frame, or an invalid ``rebalance_freq``,
-        ``book_type``, ``eps`` or ``missing_return``.
+        ``book_type="long_only"``, an infinite weight or beta, a repeated date or
+        security or dates out of order in a wide frame, an invalid
+        ``rebalance_freq``, ``book_type``, ``eps``, ``missing_return`` or
+        ``beta_fallback``, or both ``betas`` and ``beta_fn``.
     ValueError
         If any input frame is empty, malformed, or cannot be aligned, or if the
         weights skip a whole ``rebalance_freq`` period, which would let one turnover
@@ -1295,12 +1586,13 @@ class PortfolioAnalyser:
         The inputs as wide (dates x cids) float matrices, trimmed to the date window.
         ``benchmark`` and ``returns`` are None when not supplied.
     active_weights : pd.DataFrame
-        Portfolio weights net of the benchmark's. None when no benchmark was supplied.
+        Portfolio weights net of the benchmark's. None when no benchmark was
+        supplied, and for a long/short book.
     groups : pd.Series
         Subgroup label per security, indexed by cid. None when no mapping was supplied.
     cids : list of str
-        Every security covered, i.e. the portfolio's universe widened by the
-        benchmark's.
+        Every security covered, i.e. the portfolio's universe, widened by the
+        benchmark's for a long-only book.
     trade_dates : pd.DatetimeIndex
         The dates the book is reset on, implied by ``rebalance_freq``.
     rebalancings_per_year : float
@@ -1337,6 +1629,43 @@ class PortfolioAnalyser:
         exactly; a security flipping sign closes one leg and opens the other.
         ``turnover_pct_gross`` divides ``turnover`` by the mean of the drifted and
         the new gross exposure.
+    Benchmark
+        ``benchmark`` is the one benchmark, whatever the book. A long-only book is
+        measured against its weights. A long/short book's performance benchmark is
+        cash, so it has no active statistics, no active attribution and no Brinson
+        attribution; ``benchmark`` is the market its betas refer to, and its daily
+        return ``m = sum(b r) / sum(b)`` is the market return of
+        :meth:`beta_stats_returns` and of ``beta_fn``.
+    Excess returns
+        Every beta statistic is computed on returns in excess of cash,
+        ``r - r_cash``, in percentage points per observation; ``r_cash=None`` is 0%.
+        Returns must be daily, and annualisation uses 252 observations a year.
+    Timing
+        The weight row dated ``t`` is the book held during ``t``: it earns the return
+        dated ``t``. On a trade date it is the post-trade book; between trade dates it
+        is the previous one drifted through ``t - 1``. ``beta_fn`` is therefore
+        called on each trade date with returns dated strictly before it - the
+        information the book was set on - and never sees ``r(t)`` or anything later;
+        its betas hold until the next trade date. A supplied beta applies from its
+        own date on, i.e. as of ``<= t``.
+    Leg signs
+        ``w_short = min(w, 0)`` is negative, so ``beta_adj_short`` and the short
+        leg's excess return ``S`` carry the sign of the position: a short leg of
+        positive-beta names has ``beta_adj_short < 0`` and an ex-post ``beta_short <
+        0``. ``beta_short`` in :meth:`beta_stats` is the leg's average beta, positive
+        for positive-beta names. The legs are split at zero, so they add up to the
+        book exactly.
+    Beta definitions
+        Holdings-based, per date, with each security's beta at that date:
+        ``beta_long = sum(w_long b) / sum(w_long)``, ``beta_short = sum(|w_short| b)
+        / sum(|w_short|)``, ``beta_adj_long = sum(w_long b)``, ``beta_adj_short =
+        sum(w_short b)``, ``beta_net`` their sum and ``beta_gross`` their difference,
+        ``beta_ratio = beta_adj_long / |beta_adj_short|``. Betas are supplied or
+        come from ``beta_fn``; :meth:`ols_beta` regresses ``r_i - r_cash`` on
+        ``m - r_cash``. Returns-based, ex post:
+        with held weights ``w``, ``L = sum(w_long (r - r_cash))`` and ``S =
+        sum(w_short (r - r_cash))``, so ``L + S`` is the book's return over cash;
+        each of ``L``, ``S`` and ``L + S`` is regressed on ``m - r_cash``.
 
     Notes
     -----
@@ -1370,6 +1699,9 @@ class PortfolioAnalyser:
         r_cash: Optional[Union[float, pd.Series]] = None,
         eps: float = 1e-8,
         missing_return: str = "raise",
+        betas: Optional[pd.DataFrame] = None,
+        beta_fn: Optional[Callable[[pd.DataFrame, pd.Series], pd.Series]] = None,
+        beta_fallback: float = 1.0,
     ):
         if not isinstance(other_label, str):
             raise TypeError("`other_label` must be a string.")
@@ -1384,6 +1716,21 @@ class PortfolioAnalyser:
                 f"{exc} Pass the cadence the book is reset on, e.g. 'M' for monthly."
             ) from exc
         _check_drift_options(book_type, eps, missing_return)
+        if beta_fn is not None and not callable(beta_fn):
+            raise TypeError("`beta_fn` must be callable.")
+        if beta_fn is not None and betas is not None:
+            raise PortfolioInputError(
+                "Pass either `betas` or `beta_fn`, not both: supplied betas are never "
+                "mixed with computed ones."
+            )
+        if (
+            not isinstance(beta_fallback, numbers.Real)
+            or isinstance(beta_fallback, bool)
+            or not np.isfinite(beta_fallback)
+        ):
+            raise PortfolioInputError(
+                f"`beta_fallback` must be a finite number, got {beta_fallback!r}."
+            )
 
         self.other_label = other_label
         self.portfolio_name = portfolio_name
@@ -1393,22 +1740,36 @@ class PortfolioAnalyser:
         self.missing_return = missing_return
         self.r_cash = r_cash
         self._drift_cache: Optional[pd.DataFrame] = None
+        self._beta_cache: Optional[Tuple[pd.DataFrame, pd.DataFrame]] = None
+        self.beta_fn = beta_fn
+        self.beta_fallback = float(beta_fallback)
 
         self.weights = self._trim(_as_wide(weights, "weights"), start, end)
+        bench_wide = _as_wide(benchmark, "benchmark") if benchmark is not None else None
         self.benchmark = (
-            self._trim(_as_wide(benchmark, "benchmark"), start, end)
-            if benchmark is not None
-            else None
+            self._trim(bench_wide, start, end) if bench_wide is not None else None
         )
+        returns_wide = _as_wide(returns, "returns") if returns is not None else None
         self.returns = (
-            self._trim(_as_wide(returns, "returns"), start, end)
-            if returns is not None
-            else None
+            self._trim(returns_wide, start, end) if returns_wide is not None else None
         )
+        # `beta_fn` may use history before `start`, never anything after `end`.
+        cutoff = pd.Timestamp(end) if end is not None else None
+        self._returns_hist = (
+            returns_wide.loc[:cutoff] if returns_wide is not None else None
+        )
+        self._benchmark_hist = (
+            bench_wide.loc[:cutoff] if bench_wide is not None else None
+        )
+        self._betas = _read_betas(betas) if betas is not None else None
+
         self.start, self.end = self.weights.index.min(), self.weights.index.max()
         self.book_type_ = _resolve_book_type(
             self.weights.to_numpy(dtype=float), book_type, self.eps
         )
+        # A long/short book has no active position: its benchmark only defines the
+        # market its betas refer to, so it is neither aligned nor added to `cids`.
+        bench_active = self.benchmark is not None and self.book_type_ == "long_only"
         # Derived from the portfolio's own calendar: when measuring against a
         # benchmark, the benchmark drifts and reconstitutes on its own schedule, so
         # only the portfolio's rebalancings say when the book was actually traded.
@@ -1422,7 +1783,7 @@ class PortfolioAnalyser:
 
         # Held alongside the raw weights: the standalone statistics must be measured
         # on the portfolio's own universe and calendar, unaffected by the benchmark.
-        if self.benchmark is not None:
+        if bench_active:
             self._w_aligned, self._b_aligned, self.active_weights = _align_active(
                 self.weights, self.benchmark
             )
@@ -1433,9 +1794,9 @@ class PortfolioAnalyser:
             {str(k): v for k, v in dict(groups).items()} if groups is not None else None
         )
         universe = (
-            self.weights.columns
-            if self.benchmark is None
-            else self.weights.columns.union(self.benchmark.columns)
+            self.weights.columns.union(self.benchmark.columns)
+            if bench_active
+            else self.weights.columns
         )
         self.cids = list(universe)
         self.groups = (
@@ -1456,16 +1817,27 @@ class PortfolioAnalyser:
         if self.returns is None or len(self.trade_dates) < 2:
             return
         net = self.weights.fillna(0.0).sum(axis=1).reindex(self.trade_dates[:-1])
-        uninvested = (1.0 - net).abs() > _CASH_WARN_THRESHOLD
+        uninvested = (1.0 - net).abs() > _THRESHOLDS["cash_warn"]
         if uninvested.any():
             logger.warning(
                 "Net exposure differs from 100%% by more than %.0fpp on %d rebalancing "
                 "date(s), first on %s, and no `r_cash` was supplied: the drift between "
                 "rebalancings assumes a 0%% return on the cash balance (1 - net). Pass "
                 "`r_cash` to drift it at the actual rate.",
-                100 * _CASH_WARN_THRESHOLD,
+                100 * _THRESHOLDS["cash_warn"],
                 int(uninvested.sum()),
                 f"{net.index[uninvested.to_numpy()][0]:%Y-%m-%d}",
+            )
+
+    def _reject_active(self) -> None:
+        """
+        Raise for any active or benchmark call on a long/short book, whose benchmark
+        is cash.
+        """
+        if self.book_type_ == "long_short":
+            raise PortfolioInputError(
+                "active analysis is not defined for long_short books; the benchmark "
+                "is cash; use beta_stats()/beta_stats_returns()"
             )
 
     @staticmethod
@@ -1640,7 +2012,7 @@ class PortfolioAnalyser:
         """
         gross = self.weights.abs().sum(axis=1).replace(0.0, np.nan)
         typical = float(gross.median()) if gross.notna().any() else np.nan
-        if np.isfinite(typical) and typical > _PCT_WEIGHT_THRESHOLD:
+        if np.isfinite(typical) and typical > _THRESHOLDS["pct_weight"]:
             logger.warning(
                 "Gross exposure of `weights` has a median of %.1f, suggesting "
                 "percentage points rather than fractions; reported weights and "
@@ -1838,10 +2210,11 @@ class PortfolioAnalyser:
             ``active`` is True but no ``benchmark`` was supplied, or if ``as_qdf`` is
             True and every statistic is missing.
         PortfolioInputError
-            If ``leg`` is invalid, or is not "total" for an active call or a
-            long-only book; or if drifting the book meets a missing return (with
-            ``missing_return="raise"``), a return of -100% or worse, or a
-            non-positive NAV.
+            If ``active`` is True for a long/short book (its benchmark is cash; use
+            :meth:`beta_stats`), if ``leg`` is invalid, or is not "total" for an
+            active call or a long-only book; or if drifting the book meets a
+            missing return (with ``missing_return="raise"``), a return of -100% or
+            worse, or a non-positive NAV.
 
         Returns
         -------
@@ -1900,6 +2273,8 @@ class PortfolioAnalyser:
         the amount of signal churn, and the drift component of turnover grows with the
         square root of the rebalancing frequency rather than staying put.
         """
+        if active:
+            self._reject_active()
         if leg not in LEGS:
             raise PortfolioInputError(
                 f"`leg` must be one of {list(LEGS)}, got {leg!r}."
@@ -2122,6 +2497,8 @@ class PortfolioAnalyser:
             If no ``returns`` were supplied, if ``by_group`` is True without a
             ``groups`` mapping, if ``active`` is True without a ``benchmark``, or if
             ``portfolio_name`` collides with a security or subgroup name.
+        PortfolioInputError
+            If ``active`` is True for a long/short book, whose benchmark is cash.
         TypeError
             If ``lag`` is not a non-negative integer.
 
@@ -2133,6 +2510,8 @@ class PortfolioAnalyser:
             True. Contributions are in the units of ``returns``. Returned as a
             QuantamentalDataFrame when ``as_qdf`` is True.
         """
+        if active:
+            self._reject_active()
         if self.returns is None:
             raise ValueError(
                 "`returns` must be supplied to PortfolioAnalyser for attribution."
@@ -2234,6 +2613,8 @@ class PortfolioAnalyser:
             If no ``returns`` or ``groups`` were supplied to the analyser, if no
             ``benchmark`` was supplied, if the three share no dates, or if
             ``portfolio_name`` collides with a subgroup name.
+        PortfolioInputError
+            If the book is long/short, whose benchmark is cash.
         TypeError
             If ``lag`` is not a non-negative integer.
 
@@ -2244,6 +2625,7 @@ class PortfolioAnalyser:
             ``"allocation"`` and ``"selection"`` columns, in the units of ``returns``.
             Returned as a QuantamentalDataFrame when ``as_qdf`` is True.
         """
+        self._reject_active()
         if self.returns is None:
             raise ValueError(
                 "`returns` must be supplied to PortfolioAnalyser for Brinson "
@@ -2326,3 +2708,464 @@ class PortfolioAnalyser:
         if as_qdf:
             return self._stats_to_qdf(stats, xcat_prefix)
         return stats
+
+    # ----------------------------------------------------------------------------------
+    # Market beta of the legs: the benchmark of a long/short book is cash
+    # ----------------------------------------------------------------------------------
+
+    @staticmethod
+    def ols_beta(
+        window: int = 252, min_obs: int = 120
+    ) -> Callable[[pd.DataFrame, pd.Series], pd.Series]:
+        """
+        A ``beta_fn`` for the analyser: the OLS slope, with an intercept, of each
+        security's excess return on the benchmark's. Pass it as
+        ``PortfolioAnalyser(..., beta_fn=PortfolioAnalyser.ols_beta())``.
+
+        Parameters
+        ----------
+        window : int, default 252
+            Number of most recent observations the regression uses.
+        min_obs : int, default 120
+            Fewest observations, among those ``window``, on which both the security's
+            and the benchmark's returns are known. With fewer the beta is NaN, and the
+            analyser applies ``beta_fallback``.
+
+        Raises
+        ------
+        PortfolioInputError
+            Unless ``window`` and ``min_obs`` are integers with
+            ``3 <= min_obs <= window``.
+
+        Returns
+        -------
+        callable
+            ``f(excess_returns, excess_market) -> pd.Series``: given the history the
+            analyser passes in (see ``beta_fn`` in the class docstring), one beta
+            per security, estimated on the last ``window`` rows. Each security uses the
+            rows where it and the benchmark are both observed.
+        """
+        for name, value in (("window", window), ("min_obs", min_obs)):
+            if not isinstance(value, (int, np.integer)) or isinstance(value, bool):
+                raise PortfolioInputError(
+                    f"`{name}` must be an integer, got {value!r}."
+                )
+        if not 3 <= min_obs <= window:
+            raise PortfolioInputError(
+                "Need 3 <= min_obs <= window, got "
+                f"min_obs={min_obs} and window={window}."
+            )
+
+        def beta_fn(
+            excess_returns: pd.DataFrame, excess_market: pd.Series
+        ) -> pd.Series:
+            y = excess_returns.iloc[-window:].to_numpy(dtype=float)
+            x = excess_market.iloc[-window:].to_numpy(dtype=float)[:, None]
+            # Each security on its own pairs: dates where it and the market are known.
+            pair = np.isfinite(y) & np.isfinite(x)
+            n = pair.sum(axis=0)
+            y, x = np.where(pair, y, 0.0), np.where(pair, x, 0.0)
+            with np.errstate(invalid="ignore", divide="ignore"):
+                dx = np.where(pair, x - x.sum(axis=0) / n, 0.0)
+                dy = np.where(pair, y - y.sum(axis=0) / n, 0.0)
+                var = (dx**2).sum(axis=0)
+                beta = (dx * dy).sum(axis=0) / np.where(var > 0.0, var, np.nan)
+            return pd.Series(
+                np.where(n >= min_obs, beta, np.nan), index=excess_returns.columns
+            )
+
+        return beta_fn
+
+    def _benchmark_return(self, calendar: pd.DatetimeIndex, what: str) -> pd.Series:
+        """
+        The benchmark's return in percentage points on each date of ``calendar``,
+        ``m_t = sum(b_t r_t) / sum(b_t)`` with ``b_t`` the benchmark held on ``t``;
+        NaN where the benchmark has no row or holds nothing. A missing return of a
+        benchmark member follows ``missing_return``.
+        """
+        if self._benchmark_hist is None:
+            raise ValueError(
+                f"`benchmark` must be supplied to PortfolioAnalyser for {what}: its "
+                "daily return is the market the betas refer to."
+            )
+        if self._returns_hist is None:
+            raise ValueError(
+                f"`returns` must be supplied to PortfolioAnalyser for {what}."
+            )
+        _assert_daily(self._benchmark_hist.index, "benchmark")
+        # NaN is "not held"; a date with no benchmark row holds nothing at all.
+        held = self._benchmark_hist.reindex(index=calendar).fillna(0.0)
+        none = pd.Series(0.0, index=calendar)
+        rets, _ = _checked_drift_returns(
+            held,
+            self._returns_hist.reindex(index=calendar, columns=held.columns) / 100.0,
+            none,
+            none,
+            self.eps,
+            self.missing_return,
+        )
+        total = held.sum(axis=1)
+        return 100.0 * (held * rets).sum(axis=1) / total.where(total.abs() >= self.eps)
+
+    def _betas_from_fn(self) -> pd.DataFrame:
+        """
+        Betas from ``beta_fn``, one row per trade date: each call sees only the
+        excess returns dated strictly before that trade date.
+        """
+        if self._returns_hist is None:
+            raise ValueError(
+                "`returns` must be supplied to PortfolioAnalyser to use `beta_fn`."
+            )
+        calendar = self._returns_hist.index
+        _assert_daily(calendar, "returns")
+        cash = 100.0 * _cash_return_path(self.r_cash, calendar)
+        market = self._benchmark_return(calendar, "`beta_fn`") - cash
+        excess = self._returns_hist.reindex(columns=self.weights.columns)
+        excess = excess.sub(cash, axis=0)
+
+        rows = []
+        for date in self.trade_dates:
+            before = calendar.searchsorted(date, side="left")
+            out = self.beta_fn(excess.iloc[:before].copy(), market.iloc[:before].copy())
+            if not isinstance(out, pd.Series):
+                raise TypeError(
+                    "`beta_fn` must return a pd.Series of betas indexed by cid, got "
+                    f"{type(out).__name__}."
+                )
+            out = out.astype(float)
+            if np.isinf(out.to_numpy()).any():
+                raise PortfolioInputError(
+                    f"`beta_fn` returned an infinite beta on {date:%Y-%m-%d}; return "
+                    "NaN where a security has no beta."
+                )
+            rows.append(out.reindex(self.weights.columns))
+        return pd.DataFrame(rows, index=self.trade_dates, columns=self.weights.columns)
+
+    def _beta_matrix(self) -> Tuple[pd.DataFrame, pd.DataFrame]:
+        """
+        Beta of every security on every date of ``weights``, and whether it came
+        from ``betas`` or ``beta_fn`` (True) rather than the fallback (False);
+        cached.
+        """
+        if self._beta_cache is not None:
+            return self._beta_cache
+        cids = self.weights.columns
+        if self._betas is not None:
+            source = self._betas.reindex(columns=cids)
+        elif self.beta_fn is not None:
+            source = self._betas_from_fn()
+        else:
+            raise ValueError(
+                "`betas` or `beta_fn` must be supplied to PortfolioAnalyser for beta "
+                "statistics."
+            )
+        # Supplied betas apply from their own date, those of `beta_fn` from the trade
+        # date they were computed for: both as of <= t, never from a later date.
+        raw = _asof(source, self.weights.index, strict=False)
+        covered = raw.notna()
+        self._beta_cache = (raw.where(covered, self.beta_fallback), covered)
+        return self._beta_cache
+
+    def _beta_frame(self, cols: pd.Index) -> pd.DataFrame:
+        """
+        Holdings-based beta statistics of the securities ``cols``, indexed by date.
+        """
+        beta, covered = self._beta_matrix()
+        stats = pd.DataFrame(
+            _beta_block(
+                self.weights[cols].fillna(0.0).to_numpy(dtype=float),
+                beta[cols].to_numpy(dtype=float),
+                covered[cols].to_numpy(dtype=float),
+                self.eps,
+            ),
+            index=self.weights.index,
+        )[BETA_STATS]
+        stats.index.name = "real_date"
+        return stats
+
+    def _warn_on_beta_coverage(self, whole: pd.DataFrame) -> None:
+        """
+        Warn when fallback betas carry more than 10% of either leg on some date.
+        """
+        floor = _THRESHOLDS["beta_coverage_warn"]
+        low = (whole["beta_coverage_long"] < floor) | (
+            whole["beta_coverage_short"] < floor
+        )
+        if low.any():
+            logger.warning(
+                "Beta coverage is below %.0f%% of a leg's weight on %d date(s), first "
+                "on %s: those positions carry the fallback beta of %g. Supply the "
+                "missing betas.",
+                100 * floor,
+                int(low.sum()),
+                f"{low.index[low.to_numpy()][0]:%Y-%m-%d}",
+                self.beta_fallback,
+            )
+
+    def _warn_if_leg_empty(self) -> None:
+        """
+        Warn when a long/short book holds nothing on one side over the whole sample.
+        """
+        if self.book_type_ != "long_short":
+            return
+        w = self.weights.fillna(0.0).to_numpy()
+        for leg, size in (("long", w.clip(min=0.0)), ("short", -w.clip(max=0.0))):
+            if not (size.sum(axis=1) >= self.eps).any():
+                logger.warning(
+                    "The %s leg is empty over the whole sample; its beta statistics "
+                    "are NaN.",
+                    leg,
+                )
+
+    def beta_stats(
+        self,
+        by_group: bool = False,
+        leg: str = "total",
+        as_qdf: bool = False,
+        xcat_prefix: str = "PORT",
+    ) -> pd.DataFrame:
+        """
+        Holdings-based market beta of each leg, per date: the statistics of
+        :data:`BETA_STATS`, defined in the class Conventions.
+
+        Each date's weights - the post-trade book on a trade date - are combined with
+        the betas in force that date: supplied ``betas`` as of that date, or those
+        ``beta_fn`` computed on the latest trade date from returns dated strictly
+        before it. A leg with no weight has NaN averages, ratio and coverage, and
+        zero exposures.
+
+        Parameters
+        ----------
+        by_group : bool, default False
+            If True, report one set per subgroup of ``groups``. ``beta_adj_long``,
+            ``beta_adj_short``, ``beta_net`` and ``beta_gross`` sum across subgroups
+            to the whole book; the averages, ratio and coverage are normalised within
+            the subgroup's leg.
+        leg : str, default "total"
+            "total" for every column; "long" or "short" for that leg's columns under
+            the names "beta", "beta_adj" and "beta_coverage".
+        as_qdf : bool, default False
+            If True, return a QuantamentalDataFrame, as in :meth:`weight_stats`.
+        xcat_prefix : str, default "PORT"
+            Prefix of the category names when ``as_qdf`` is True.
+
+        Raises
+        ------
+        PortfolioInputError
+            If ``leg`` is invalid; or, with ``beta_fn``, if the returns or the
+            benchmark are not daily, a benchmark member's return is missing and
+            ``missing_return`` is "raise", or ``beta_fn`` returns an infinite beta.
+        ValueError
+            If neither ``betas`` nor ``beta_fn`` was supplied, ``beta_fn`` lacks
+            ``returns`` or ``benchmark``, or ``by_group`` is True without
+            ``groups``.
+        TypeError
+            If ``beta_fn`` does not return a pd.Series.
+
+        Returns
+        -------
+        pd.DataFrame
+            Tidy frame with a "real_date" column, a "group" column when ``by_group``
+            is True, and the statistics; one row per date of ``weights``.
+        """
+        if leg not in LEGS:
+            raise PortfolioInputError(
+                f"`leg` must be one of {list(LEGS)}, got {leg!r}."
+            )
+        if by_group and self._group_map is None:
+            raise ValueError(
+                "`groups` must be supplied to PortfolioAnalyser for subgroup "
+                "statistics."
+            )
+
+        whole = self._beta_frame(self.weights.columns)
+        _check_identity(
+            whole["beta_net"],
+            whole["beta_adj_long"] + whole["beta_adj_short"],
+            "beta_net == beta_adj_long + beta_adj_short",
+        )
+        self._warn_on_beta_coverage(whole)
+        self._warn_if_leg_empty()
+
+        if by_group:
+            labels = _group_labels(
+                self.weights.columns, self._group_map, self.other_label
+            )
+            grouped = {
+                label: self._beta_frame(labels.index[labels == label])
+                for label in sorted(labels.unique())
+            }
+            for stat in BETA_ADDITIVE_STATS:
+                _check_identity(
+                    sum(block[stat] for block in grouped.values()),
+                    whole[stat],
+                    f"{stat} summed over groups == whole book",
+                )
+            stats = self._tidy(None, grouped)
+        else:
+            stats = self._tidy(whole, None)
+
+        if leg != "total":
+            stats = _leg_view(stats, leg, ["beta", "beta_adj", "beta_coverage"])
+        return self._stats_to_qdf(stats, xcat_prefix) if as_qdf else stats
+
+    def _leg_excess_returns(self, cash: pd.Series) -> pd.DataFrame:
+        """
+        Excess returns over cash of the long leg, the short leg and the book, in
+        percentage points, from the weights held on each date.
+
+        Parameters
+        ----------
+        cash : pd.Series
+            Return on cash in percentage points on every date of ``weights``.
+        """
+        weights = self.weights
+        held = _held_weights(
+            weights,
+            self.trade_dates.intersection(weights.index),
+            self.returns,
+            self.r_cash,
+            self.eps,
+            self.missing_return,
+        )
+        net = held.sum(axis=1)
+        # Checked on every row: the drift above never reads the return of the last
+        # day before a trade, which the held book does earn.
+        rets, _ = _checked_drift_returns(
+            held,
+            self.returns.reindex(index=held.index, columns=held.columns) / 100.0,
+            1.0 - net,
+            cash.reindex(held.index) / 100.0,
+            self.eps,
+            self.missing_return,
+        )
+        rets = 100.0 * rets
+        cash = cash.reindex(held.index)
+        excess = rets.sub(cash, axis=0)
+        long = (held.clip(lower=0.0) * excess).sum(axis=1)
+        short = (held.clip(upper=0.0) * excess).sum(axis=1)
+        book = (held * rets).sum(axis=1) + (1.0 - net) * cash
+        _check_identity(long + short, book - cash, "L + S == R_p - r_cash")
+        return pd.DataFrame({"long": long, "short": short, "total": long + short})
+
+    def beta_stats_returns(
+        self, window: Optional[int] = None, ex_ante: bool = True
+    ) -> pd.DataFrame:
+        """
+        Ex-post market beta of each leg: OLS of the legs' excess returns on the
+        market's, with an intercept.
+
+        With the weights held on each date ``t`` (the post-trade book drifted on NAV,
+        see the class Conventions), ``L_t = sum(w_long (r - r_cash))`` and ``S_t =
+        sum(w_short (r - r_cash))``, so that ``L_t + S_t`` is the book's return over
+        cash. ``L``, ``S`` and ``L + S`` are each regressed on ``m - r_cash``, ``m``
+        being the benchmark's return (see the class Conventions),
+        over the same dates, so ``beta_total = beta_long + beta_short`` and
+        ``alpha_total = alpha_long + alpha_short``. ``beta_short`` is negative for a
+        short leg of positive-beta names, and ``hedge_ratio = -beta_short /
+        beta_long`` is the share of the long leg's beta the shorts offset.
+
+        Parameters
+        ----------
+        window : int, optional
+            None for one regression over the whole sample; an integer of at least 6
+            for rolling regressions over that many observations, each needing
+            ``window // 2``.
+        ex_ante : bool, default True
+            If True, add ``beta_net_ex_ante``: the mean of :meth:`beta_stats`'
+            ``beta_net`` over the same dates, for comparison with ``beta_total``.
+
+        Raises
+        ------
+        PortfolioInputError
+            If ``window`` is invalid; if the weights or the benchmark are not daily;
+            if a series ``r_cash`` has a gap; or if the return of a held security or
+            a benchmark member is missing and ``missing_return`` is "raise".
+        ValueError
+            If ``returns`` or ``benchmark`` are missing, or the benchmark's return is
+            known on fewer than three dates of the weights.
+
+        Returns
+        -------
+        pd.DataFrame
+            A "real_date" column and the statistics of :data:`BETA_RETURN_STATS`
+            (without ``beta_net_ex_ante`` when ``ex_ante`` is False). One row dated on
+            the last date of the sample when ``window`` is None, otherwise one row per
+            date, NaN until ``window // 2`` observations are available. Alphas are in
+            percentage points a year (252 observations); ``se_beta_total`` is the
+            plain OLS standard error, not robust to autocorrelation.
+        """
+        if window is not None and (
+            not isinstance(window, (int, np.integer))
+            or isinstance(window, bool)
+            or window < 6
+        ):
+            raise PortfolioInputError(
+                "`window` must be None (the whole sample) or an integer of at least 6 "
+                f"observations, got {window!r}."
+            )
+        if self.returns is None:
+            raise ValueError(
+                "`returns` must be supplied to PortfolioAnalyser for "
+                "beta_stats_returns."
+            )
+        calendar = self.weights.index
+        _assert_daily(calendar, "weights")
+        market = self._benchmark_return(calendar, "beta_stats_returns")
+        if market.notna().sum() < 3:
+            raise ValueError(
+                f"The benchmark's return is known on only {int(market.notna().sum())} "
+                "date(s) of the weights; a regression needs at least three."
+            )
+        cash = 100.0 * _cash_return_path(self.r_cash, calendar)
+        if cash.isna().any():
+            raise PortfolioInputError(
+                f"`r_cash` has no value on {int(cash.isna().sum())} date(s) of the "
+                f"weights, first on {cash.index[cash.isna().to_numpy()][0]:%Y-%m-%d}; "
+                "extend the series to cover every date."
+            )
+        self._warn_if_leg_empty()
+
+        legs = self._leg_excess_returns(cash)
+        sample = market.notna().to_numpy()
+        m, y = (market - cash)[sample], legs[sample]
+        if len(m) < _THRESHOLDS["min_ex_post_obs"]:
+            logger.warning(
+                "The ex-post sample holds only %d observations, fewer than %d; the "
+                "regression betas are imprecise.",
+                len(m),
+                _THRESHOLDS["min_ex_post_obs"],
+            )
+
+        fit = _ols_on_market(y, m, window)
+        _check_identity(
+            fit["beta_total"],
+            fit["beta_long"] + fit["beta_short"],
+            "beta_total == beta_long + beta_short",
+        )
+        _check_identity(
+            fit["alpha_total"],
+            fit["alpha_long"] + fit["alpha_short"],
+            "alpha_total == alpha_long + alpha_short",
+        )
+        for leg in ("long", "short", "total"):
+            fit[f"alpha_{leg}"] *= _REBALANCINGS_PER_YEAR["B"]
+        beta_long = fit["beta_long"]
+        fit["hedge_ratio"] = (-fit["beta_short"] / beta_long).where(
+            beta_long.abs() >= self.eps
+        )
+
+        columns = list(BETA_RETURN_STATS)
+        if ex_ante:
+            whole = self._beta_frame(self.weights.columns)
+            self._warn_on_beta_coverage(whole)
+            fit["beta_net_ex_ante"] = _window(
+                whole["beta_net"].reindex(m.index), window
+            ).mean()
+        else:
+            columns.remove("beta_net_ex_ante")
+
+        if window is None:
+            fit = fit.iloc[[-1]]
+        fit.index.name = "real_date"
+        return fit[columns].reset_index()
