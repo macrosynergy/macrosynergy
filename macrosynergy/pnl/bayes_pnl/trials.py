@@ -411,6 +411,7 @@ class BayesianPnLTrials:
         eta_t ~ N(0, omega**2)          (period effect common to all versions)
         theta = m * 1 + a,  a ~ N_K(0, tau**2 C),  m ~ N(m0, s0**2)
         omega ~ half-normal(omega_scale),  tau ~ half-normal(tau_scale)
+        (or omega ~ omega_prior, tau ~ tau_prior when those are given)
 
     V is *known* sampling noise of a period Sharpe ratio: there is no free
     common dispersion, so dispersion cannot be learned from differences between
@@ -484,7 +485,18 @@ class BayesianPnLTrials:
         Relative prior variance of each design choice's main effects (see
         ``design_correlation``); default equal. Only allowed with ``design``.
     tau_scale, omega_scale : float
-        Half-normal scales of the version spread tau and the period effect omega.
+        Half-normal scales of the version spread tau and the period effect omega,
+        used when ``tau_prior`` / ``omega_prior`` are not given.
+    tau_prior, omega_prior : SDPrior, optional
+        Proper priors on tau and omega in place of the half-normal, e.g.
+        ``SDPrior(0.5, 0.75)`` for an inverse-gamma prior on the variance with
+        the implied standard deviation's mean and sd. Any object with
+        normalised ``logpdf`` and ``ppf`` methods on the scale works. Unlike the
+        half-normal, the inverse-gamma puts almost no mass near zero, so it
+        leans against full pooling (tau = 0) and a negligible period effect
+        (omega = 0). The default grid then spans the prior's 99.9th percentile
+        or the data-based bound, whichever is larger; the edge-mass warning
+        reports any truncation of the posterior.
     weights : dict or one-dimensional array, optional
         Research-choice probabilities of the versions for target "draw";
         default equal. They never multiply the likelihood.
@@ -573,6 +585,8 @@ class BayesianPnLTrials:
         mean_prior=None,
         tau_scale=0.5,
         omega_scale=0.5,
+        tau_prior=None,
+        omega_prior=None,
         weights=None,
         variant_names=None,
         n_tau=61,
@@ -688,6 +702,13 @@ class BayesianPnLTrials:
             raise TypeError("mean_prior must be a NormalPrior.")
         self.tau_scale = _positive(tau_scale, "tau_scale")
         self.omega_scale = _positive(omega_scale, "omega_scale")
+        for name, scale_prior in (("tau_prior", tau_prior), ("omega_prior", omega_prior)):
+            if scale_prior is not None and not (
+                callable(getattr(scale_prior, "logpdf", None))
+                and callable(getattr(scale_prior, "ppf", None))
+            ):
+                raise TypeError(f"{name} must provide logpdf and ppf, e.g. an SDPrior.")
+        self.tau_prior, self.omega_prior = tau_prior, omega_prior
         n_tau, n_omega = _count(n_tau, "n_tau"), _count(n_omega, "n_omega")
         grand = float(x.mean())
         per_year = _positive(observations_per_year, "observations_per_year")
@@ -708,11 +729,11 @@ class BayesianPnLTrials:
         self.periods = None
         self._prepare()
         upper_omega = max(
-            float(stats.halfnorm.ppf(1 - 1e-5, scale=self.omega_scale)),
+            self._scale_upper(self.omega_prior, self.omega_scale),
             4 * float(np.std(x.mean(axis=1), ddof=1)) if self.n_periods > 1 else 0.0,
         )
         upper_tau = max(
-            float(stats.halfnorm.ppf(1 - 1e-5, scale=self.tau_scale)),
+            self._scale_upper(self.tau_prior, self.tau_scale),
             4 * float(np.std(x.mean(axis=0))) + abs(float(x.mean()) - prior.mean),
         )
         omega_axis = (
@@ -858,6 +879,19 @@ class BayesianPnLTrials:
         self._logdet_V = 2 * float(np.log(np.diag(np.linalg.cholesky(V))).sum())
 
     @staticmethod
+    def _scale_upper(scale_prior, scale):
+        """Upper end of a default scale axis implied by the prior alone."""
+        if scale_prior is None:
+            return float(stats.halfnorm.ppf(1 - 1e-5, scale=scale))
+        return float(scale_prior.ppf(0.999))
+
+    @staticmethod
+    def _scale_logpdf(values, scale_prior, scale):
+        if scale_prior is None:
+            return stats.halfnorm.logpdf(values, scale=scale)
+        return np.asarray(scale_prior.logpdf(values), dtype=float)
+
+    @staticmethod
     def _refined(axis, marginal):
         if len(axis) < 3:
             return axis
@@ -943,9 +977,9 @@ class BayesianPnLTrials:
         omega_cells = np.broadcast_to(omega[:, None], log_mass.shape[1:])
         tau_cells = np.broadcast_to(tau[None, :], log_mass.shape[1:])
         if len(omega) > 1:
-            log_mass += stats.halfnorm.logpdf(omega_cells, scale=self.omega_scale)
+            log_mass += self._scale_logpdf(omega_cells, self.omega_prior, self.omega_scale)
         if len(tau) > 1:
-            log_mass += stats.halfnorm.logpdf(tau_cells, scale=self.tau_scale)
+            log_mass += self._scale_logpdf(tau_cells, self.tau_prior, self.tau_scale)
         log_mass += np.log(np.outer(_widths(omega), _widths(tau)))
         log_mass -= np.log(n_parts)
         normalizer = special.logsumexp(log_mass)

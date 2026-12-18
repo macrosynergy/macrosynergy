@@ -1187,3 +1187,34 @@ def test_no_true_value_in_a_structured_family_rarely_looks_convincing():
         hits_alone += alone.prob_mean_above(0.0) > 0.95
     assert hits / n_worlds <= 0.10
     assert hits_alone > hits
+
+
+# ------------------------------------------------------------ scale priors
+
+
+def test_scale_priors_reweight_the_half_normal_posterior():
+    from macrosynergy.pnl.bayes_pnl import SDPrior
+
+    grids = dict(omega_grid=np.linspace(0.0, 2.0, 41), tau_grid=np.linspace(0.0, 1.5, 31))
+    base = BayesianPnLTrials(DATA3, R3, period_years=1, **grids)
+    prior = SDPrior(0.5, 0.75)
+    fit = BayesianPnLTrials(DATA3, R3, period_years=1, omega_prior=prior, tau_prior=prior, **grids)
+    ratio = (
+        prior.logpdf(base._omega_cells)
+        + prior.logpdf(base._tau_cells)
+        - stats.halfnorm.logpdf(base._omega_cells, scale=0.5)
+        - stats.halfnorm.logpdf(base._tau_cells, scale=0.5)
+    )
+    expected = base._cell_mass * np.exp(ratio - np.max(ratio[np.isfinite(ratio)]))
+    expected = np.where(np.isfinite(expected), expected, 0.0)
+    np.testing.assert_allclose(fit._cell_mass, expected / expected.sum(), atol=1e-12)
+    assert fit.mass[0, :].sum() == 0 and fit.mass[:, 0].sum() == 0
+    assert fit.expectation("a") != pytest.approx(base.expectation("a"))
+
+
+def test_scale_priors_default_is_half_normal_and_bad_prior_is_rejected():
+    base = BayesianPnLTrials(DATA3, R3, period_years=1)
+    same = BayesianPnLTrials(DATA3, R3, period_years=1, omega_prior=None, tau_prior=None)
+    np.testing.assert_array_equal(base._cell_mass, same._cell_mass)
+    with pytest.raises(TypeError):
+        BayesianPnLTrials(DATA3, R3, period_years=1, tau_prior=0.5)
