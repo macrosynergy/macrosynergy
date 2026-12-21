@@ -4,7 +4,7 @@ import numpy as np
 import pandas as pd
 from sklearn.ensemble import RandomForestRegressor
 from sklearn.feature_selection import SelectKBest, f_regression
-from sklearn.linear_model import LinearRegression, Ridge
+from sklearn.linear_model import Lasso, LinearRegression, Ridge
 from sklearn.model_selection import KFold
 from sklearn.neighbors import KNeighborsRegressor
 from sklearn.pipeline import Pipeline
@@ -96,6 +96,50 @@ class TestModelAveragingFeatureImportances(unittest.TestCase):
 
         np.testing.assert_allclose(result, expected, atol=1e-5)
         self.assertTrue(not hasattr(ma_reg, "coef_"))
+
+    def test_zero_weight_models_choose_the_attribute(self):
+        # With two models and "max-min" temperature the weights are 0.73 and 0.27,
+        # so min_weight=0.5 zeroes the weaker shallow tree
+        estimators = [
+            ("lr", LinearRegression(), {}),
+            ("dt", DecisionTreeRegressor(max_depth=1, random_state=0), {}),
+        ]
+
+        ma_reg = ModelAveragingRegressor(
+            estimators=estimators,
+            cv=KFold(n_splits=3),
+            min_weight=0.5,
+        ).fit(self.X, self.y)
+
+        self.assertEqual(ma_reg.weights_["dt"], 0)
+
+        # The tree still makes this a mix, so feature importances are set, from
+        # the linear model alone
+        lr_fi = np.abs(ma_reg.best_estimators_["lr"].coef_)
+        expected = lr_fi / lr_fi.sum()
+
+        np.testing.assert_allclose(ma_reg.feature_importances_, expected, atol=1e-5)
+        self.assertTrue(not hasattr(ma_reg, "coef_"))
+
+    def test_all_zero_coef_model_adds_zero_importance(self):
+        estimators = [
+            ("lasso", Lasso(alpha=100), {}),
+            ("dt", DecisionTreeRegressor(random_state=0), {}),
+        ]
+
+        ma_reg = ModelAveragingRegressor(
+            estimators=estimators,
+            cv=KFold(n_splits=3),
+            temperature=1.0,
+        ).fit(self.X, self.y)
+
+        np.testing.assert_array_equal(ma_reg.best_estimators_["lasso"].coef_, 0)
+        self.assertGreater(ma_reg.weights_["lasso"], 0)
+
+        dt_fi = ma_reg.best_estimators_["dt"].feature_importances_
+        expected = ma_reg.weights_["dt"] * dt_fi / dt_fi.sum()
+
+        np.testing.assert_allclose(ma_reg.feature_importances_, expected, atol=1e-5)
 
     def test_not_all_models_have_coef_or_feature_importances_(self):
         estimators = [

@@ -1,3 +1,4 @@
+import numbers
 import warnings
 from typing import Dict, List, Optional, Tuple, Union
 
@@ -22,45 +23,49 @@ class HierarchicalRegression(BaseEstimator, RegressorMixin):
         Regularization strength to pull local coefficients towards global coefficients.
         When groups is provided, local coefficients are instead pulled towards the
         coefficients of their group. When shrink_to_global is False and groups is
-        None, local slopes are pulled towards zero and local intercepts are not
-        penalized.
+        None, local slopes are pulled towards zero and local intercepts are only
+        penalized when shrink_intercept is True.
     global_lambda : float, default=1
         Regularization strength to pull global slopes towards zero. The global
-        intercept is not penalized. Has no effect when shrink_to_global is False.
+        intercept is only penalized when shrink_intercept is True. Has no effect
+        when shrink_to_global is False.
     positive : bool, default=False
         Whether to constrain all coefficients to be positive. Default is False.
     fit_intercept : bool, default=True
         Whether to fit an intercept term. Default is True.
-    min_xs_samples : int, default=36
-        Minimum number of samples required in each group for the group to be considered
-        a contribution to the mean squared error component of the loss function.
-    groups : Union[Dict, str], default=None
-        Mapping of group names to list-likes of cross-sections. If "cluster", the
-        groups are instead formed at fit time by hierarchical agglomerative clustering
-        of the correlations between the returns of the cross-sections. Default is None,
-        meaning that local coefficients are shrunk directly towards the global coefficients.
+    groups : Union[Dict, List, str], default=None
+        Groups of cross-sections. A dictionary maps group names to list-likes of
+        cross-sections. A list holds one list-like of cross-sections per group,
+        labelled by its position in the list. If "cluster", the groups are instead
+        formed at fit time by hierarchical agglomerative clustering of the
+        correlations between the returns of the cross-sections. Default is None,
+        meaning that local coefficients are shrunk directly towards the global
+        coefficients.
     group_lambda : float, default=1
         Regularization strength to pull group coefficients towards global coefficients.
         When shrink_to_global=False, group slopes are instead pulled towards zero
-        and group intercepts are not penalized. Has no effect when groups is None.
+        and group intercepts are only penalized when shrink_intercept is True. Has
+        no effect when groups is None.
     scale_group_lambda : bool, default=False
-        Whether to divide group_lambda by the number of groups, so the group
-        penalty is a mean rather than a sum over groups. Has no effect when groups
-        is None. Default is False.
+        Whether to divide group_lambda by the number of groups, so the penalty is
+        invariant to the number of groups. Has no effect when groups is None.
+        Default is False.
     shrink_to_global : bool, default=True
-        Whether to fit global coefficients at the top of the hierarchy. Default is True.
+        Whether to fit global coefficients that the group coefficients, or the local
+        coefficients when groups is None, are shrunk towards. Default is True.
     n_clusters : int, default=2
         Number of groups to form when groups is "cluster".
-    linkage : str, default="average"
-        Linkage method used to merge clusters when groups is "cluster". One of
-        "average", "complete" or "single". Default is "average".
     min_overlap : int, default=36
         Minimum number of dates two cross-sections must share for the correlation of
-        their returns to be estimated when groups is "cluster". Pairs with less
-        overlap are treated as uncorrelated. Default is 36.
+        their returns to be estimated when groups is "cluster". Pairs that don't meet
+        the requirement are treated as uncorrelated. Default is 36.
     cluster_on_relative_returns : bool, default=False
         Whether to cluster on returns relative to the cross-sectional mean of each
         date, rather than raw returns, when groups is "cluster". Default is False.
+    shrink_intercept : bool, default=False
+        Whether to also shrink towards zero the intercepts of the coefficients whose
+        slopes are shrunk towards zero. Has no effect when fit_intercept is False.
+        Default is False.
 
     Notes
     -----
@@ -77,12 +82,21 @@ class HierarchicalRegression(BaseEstimator, RegressorMixin):
     each country. This is low-bias but high-variance, since each model sees less data.
 
     A balance can be found between these three cases by balancing this bias-variance
-    trade-off. Introduction of bias to the country-by-country models
-    can lead to a potentially substantial reduction in variance. Mathematically, this
-    fit is found by minimizing the sum of squared residuals for each country, with a
-    term that penalizes deviation of country-specific coefficients from group
-    coefficients, which in turn penalizes deviation from global coefficients. The
-    global slopes are also penalized to prevent them from growing too large.
+    trade-off. This is done by placing priors along the hierarchy: country-specific
+    coefficients have a prior centred on the coefficients of their group, and group
+    coefficients have a prior centred on the global coefficients. The priors stop the
+    fit from being driven by each country's likelihood alone, introducing bias to the
+    country-by-country models in exchange for a reduction in variance. Each lambda
+    controls the variance of its prior: a larger lambda means a tighter prior and more
+    shrinkage. Group and global coefficients are separate priors, and which works
+    better depends on the dataset, so either level can be left out through groups and
+    shrink_to_global.
+
+    Mathematically, this fit is found by minimizing the sum of squared residuals for
+    each country, with a term that penalizes deviation of country-specific
+    coefficients from group coefficients, which in turn penalizes deviation from
+    global coefficients. The global slopes are also penalized to prevent them from
+    growing too large.
 
     The loss function is as follows:
 
@@ -95,7 +109,8 @@ class HierarchicalRegression(BaseEstimator, RegressorMixin):
             \lambda_{\text{group}} \sum_{g=1}^{G} ||\gamma_g - \beta||_{2}^{2} +
             \lambda_{\text{global}} ||\tilde{\beta}||_{2}^{2}
 
-    where :math:`\tilde{\beta}` is :math:`\beta` without its intercept.
+    where :math:`\tilde{\beta}` is :math:`\beta` without its intercept, or
+    :math:`\beta` itself when shrink_intercept is True.
 
     When scale_group_lambda is True, :math:`\lambda_{\text{group}}` is replaced by
     :math:`\lambda_{\text{group}} / G`.
@@ -104,11 +119,11 @@ class HierarchicalRegression(BaseEstimator, RegressorMixin):
     global coefficients, whose slopes are themselves shrunk towards 0.
 
     When shrink_to_global is False, no coefficients are shrunk towards global
-    coefficients. Instead, the top level of the hierarchy, the local coefficients or
-    the group coefficients when groups is provided, has its slopes shrunk towards 0.
+    coefficients. Instead, the slopes of the group coefficients, or of the local
+    coefficients when groups is None, are shrunk towards 0.
 
-    Intercepts at the top of the hierarchy are never shrunk towards 0. This matches
-    sklearn's Ridge behaviour.
+    By default, intercepts are not shrunk towards 0. This matches sklearn's Ridge
+    behaviour. Setting shrink_intercept to True shrinks them towards 0 as well.
 
     When groups="cluster", the training targets are pivoted to one time series
     per cross-section and the Pearson correlation :math:`\rho_{ij}` of each pair is
@@ -129,30 +144,28 @@ class HierarchicalRegression(BaseEstimator, RegressorMixin):
         global_lambda=1,
         positive=False,
         fit_intercept=True,
-        min_xs_samples=36,
         groups=None,
         group_lambda=1,
         scale_group_lambda=False,
         shrink_to_global=True,
         n_clusters=2,
-        linkage="average",
         min_overlap=36,
         cluster_on_relative_returns=False,
+        shrink_intercept=False,
     ):
         # Attributes
         self.local_lambda = local_lambda
         self.global_lambda = global_lambda
         self.positive = positive
         self.fit_intercept = fit_intercept
-        self.min_xs_samples = min_xs_samples
         self.groups = groups
         self.group_lambda = group_lambda
         self.scale_group_lambda = scale_group_lambda
         self.shrink_to_global = shrink_to_global
         self.n_clusters = n_clusters
-        self.linkage = linkage
         self.min_overlap = min_overlap
         self.cluster_on_relative_returns = cluster_on_relative_returns
+        self.shrink_intercept = shrink_intercept
 
     def fit(self, X, y, sample_weight=None):
         """
@@ -196,20 +209,28 @@ class HierarchicalRegression(BaseEstimator, RegressorMixin):
         self.n_cids_ = len(self.cids_)
         self.n_features_ = X.shape[1]
 
-        self._set_cid_sufficient_statistics(X, y, sample_weight)
+        self._set_cross_section_sufficient_statistics(X, y, sample_weight)
         self._set_groups(X, y)
 
+        # Each coefficient row is shrunk towards its parent row. parents[r] is
+        # the index of that row, or -1 for a root, which is shrunk towards zero.
         parents, lambdas = self._coef_hierarchy()
 
-        # Row r of diff_matrix_ @ weights is beta_r - beta_parent(r)
+        # diff_matrix_ has shape (n_rows, n_rows). Row r has +1 in column r (the
+        # row itself) and -1 in column parents[r] (its parent), so row r of
+        # diff_matrix_ @ weights is beta_r - beta_parent(r). A root has only the
+        # +1, so its row is beta_r, i.e. shrunk towards zero.
         n_rows = parents.shape[0]
-        children = np.flatnonzero(parents >= 0)
+        children = np.flatnonzero(parents >= 0)  # rows that have a parent
         self.diff_matrix_ = np.eye(n_rows)
         self.diff_matrix_[children, parents[children]] = -1
 
-        # shrinkage_[r, j] is the penalty strength on feature j of row r
+        # shrinkage_ has shape (n_rows, n_features), the shape of diff_matrix_ @ weights.
+        # Entry (r, j) is the penalty strength on feature j of row r. Every feature of
+        # row r gets lambdas[r]. The penalty is then
+        # sum(shrinkage_ * (diff_matrix_ @ weights) ** 2).
         self.shrinkage_ = np.repeat(lambdas[:, None], self.n_features_, axis=1)
-        if self.fit_intercept:
+        if self.fit_intercept and not self.shrink_intercept:
             self.shrinkage_[parents < 0, 0] = 0  # don't shrink top level intercept
 
         coefs = self._calculate_map_coefs(
@@ -319,9 +340,9 @@ class HierarchicalRegression(BaseEstimator, RegressorMixin):
             xty=self.Xty_cid_,
         )
 
-    def _set_cid_sufficient_statistics(self, X, y, sample_weight):
+    def _set_cross_section_sufficient_statistics(self, X, y, sample_weight):
         """
-        For each cid compute the following statistics:
+        For each cross-section compute the following statistics:
             * X^T W X / s
             * X^T W y / s
             * y^T W y / s
@@ -362,10 +383,22 @@ class HierarchicalRegression(BaseEstimator, RegressorMixin):
         if not isinstance(self.scale_group_lambda, (bool, np.bool_)):
             raise TypeError("scale_group_lambda must be a boolean")
 
-        if isinstance(self.groups, str):
+        groups = self.groups
+        if isinstance(groups, str):
             self.cid_to_group_ = self._cluster_groups(X, y)
+        elif isinstance(groups, dict):
+            self.cid_to_group_ = _validate_groups(groups, self.cids_)
+        elif isinstance(groups, (list, tuple)) and not any(
+            isinstance(group_cids, str) for group_cids in groups
+        ):
+            # A list of groups is labelled by position
+            self.cid_to_group_ = _validate_groups(dict(enumerate(groups)), self.cids_)
         else:
-            self.cid_to_group_ = _validate_groups(self.groups, self.cids_)
+            raise TypeError(
+                "`groups` must be a dictionary mapping group names to lists of "
+                "cross-sections, a list of lists of cross-sections or the string "
+                f"'cluster', got {groups!r}."
+            )
 
         self.groups_ = sorted(set(self.cid_to_group_.values()))
         self.n_groups_ = len(self.groups_)
@@ -417,20 +450,15 @@ class HierarchicalRegression(BaseEstimator, RegressorMixin):
                 f"`groups` must be a dictionary mapping group names to lists of "
                 f"cross-sections or the string 'cluster', got '{self.groups}'."
             )
-        if not isinstance(self.n_clusters, (int, np.integer)):
+        if not isinstance(self.n_clusters, numbers.Integral):
             raise TypeError("n_clusters must be an integer")
-        if not isinstance(self.min_overlap, (int, np.integer)):
+        if not isinstance(self.min_overlap, numbers.Integral):
             raise TypeError("min_overlap must be an integer")
         if not isinstance(self.cluster_on_relative_returns, (bool, np.bool_)):
             raise TypeError("cluster_on_relative_returns must be a boolean")
         if self.n_clusters < 1:
             raise ValueError("n_clusters must be at least 1")
 
-        valid_linkages = ["average", "complete", "single"]
-        if self.linkage not in valid_linkages:
-            raise ValueError(
-                f"`linkage` must be one of {valid_linkages}, got {self.linkage!r}."
-            )
         if self.min_overlap < 2:
             raise ValueError(
                 f"`min_overlap` must be at least 2, got {self.min_overlap}."
@@ -439,7 +467,8 @@ class HierarchicalRegression(BaseEstimator, RegressorMixin):
         if self.n_clusters > self.n_cids_:
             warnings.warn(
                 f"`n_clusters` ({self.n_clusters}) is larger than the number of "
-                f"training cross-sections ({self.n_cids_}). Falling back to a single cluster.",
+                f"training cross-sections ({self.n_cids_}). Falling back to a "
+                f"single cluster.",
                 UserWarning,
             )
             n_clusters = 1
@@ -454,7 +483,7 @@ class HierarchicalRegression(BaseEstimator, RegressorMixin):
             cids=self.cids_,
             n_clusters=n_clusters,
             min_overlap=self.min_overlap,
-            linkage=self.linkage,
+            linkage="average",
             relative_returns=self.cluster_on_relative_returns,
         )
 
@@ -578,7 +607,11 @@ def _compute_sufficient_statistics(
         else np.asarray(sample_weight, dtype=float)
     )
 
-    # One stable sort makes each cross-section's rows a contiguous block
+    # Sort the rows once by cross-section, so each cross-section's rows form one
+    # contiguous block in memory. The loop below is then faster as it takes each block
+    # as a slice, a view with no copy, instead of a boolean mask, which scans all
+    # rows and copies the selected ones for every cross-section. The stable sort
+    # keeps each cross-section's rows in their original order.
     cid_codes = pd.Categorical(x.index.get_level_values(0), categories=cids).codes
     order = np.argsort(cid_codes, kind="stable")
     starts = np.searchsorted(cid_codes[order], np.arange(n_cids + 1))
@@ -620,13 +653,10 @@ def _cluster_returns(
         rets = rets.unstack(level=0).reindex(columns=cids)
         if relative_returns:
             rets = rets.sub(rets.mean(axis=1), axis=0)
-        corr = rets.corr(min_periods=min_overlap).to_numpy()
 
-        corr = np.nan_to_num(corr, nan=0.0)
-        np.fill_diagonal(corr, 1)
-
+        corr = rets.corr(min_periods=min_overlap).fillna(0).to_numpy()
+        # Rounding can push a correlation just above 1, making the sqrt NaN
         dist = np.sqrt(np.clip(0.5 * (1 - corr), 0, None))
-        np.fill_diagonal(dist, 0)
 
         linkage_matrix = hierarchy.linkage(
             y=squareform(dist, checks=False), method=linkage
@@ -661,13 +691,42 @@ def _coef_hierarchy(
     shrink_to_global: bool = True,
     scale_group_lambda: bool = False,
 ) -> Tuple[np.ndarray, np.ndarray]:
+    """
+    Arrange the coefficient rows as a tree. For each row, return the row it is
+    shrunk towards and how strongly.
+
+    All coefficient vectors are stacked into one (n_rows, n_features) matrix
+    in this order:
+
+        rows 0 .. n_cids - 1              local coefficients, in cids order
+        rows n_cids .. n_cids + G - 1     group coefficients, in groups order
+                                          (when groups is not None)
+        row n_rows - 1                    global coefficients
+                                          (when shrink_to_global is True)
+
+    The returned arrays are indexed by row:
+
+    * parents[r] is the index of the parent row of r, the row whose coefficients
+      r is shrunk towards. -1 marks a root, which has no parent and whose slopes
+      are shrunk towards zero.
+    * lambdas[r] is the strength of the penalty pulling row r towards its parent,
+      or towards zero when r is a root.
+
+    Example: cids = [A, B, C], with A and B in group 0, C in group 1, and
+    shrink_to_global=True. The rows are [A, B, C, g0, g1, global], and
+
+        parents = [3, 3, 4, 5, 5, -1]
+        lambdas = [local, local, local, group, group, global]
+    """
     n_cids = len(cids)
 
     # Local rows start at the top of the hierarchy, as roots with parent -1
     parents = [-1] * n_cids
     lambdas = [local_lambda] * n_cids
 
-    # Each local row points at its group row, and the group rows become the roots
+    # Add one row per group, after the local rows. group_rows maps each group
+    # label to its row index. Each local row takes its group's row as parent,
+    # and the group rows become the roots.
     if groups is not None:
         group_rows = {group: n_cids + k for k, group in enumerate(groups)}
         parents = [group_rows[cid_to_group[cid]] for cid in cids]
@@ -676,7 +735,10 @@ def _coef_hierarchy(
             group_lambda = group_lambda / len(groups)
         lambdas += [group_lambda] * len(groups)
 
-    # The current roots point at one global row, which becomes the only root
+    # Add the global row last. Every current root (the group rows, or the local
+    # rows when groups is None) takes the global row as parent, and the global
+    # row becomes the only root. Lambdas are unchanged: those rows are now
+    # shrunk towards the global row instead of towards zero.
     if shrink_to_global:
         global_row = len(parents)
         parents = [global_row if p == -1 else p for p in parents] + [-1]
@@ -706,8 +768,7 @@ def _validate_groups(
 ) -> Dict[str, List[str]]:
     if not isinstance(groups, dict):
         raise TypeError(
-            "groups must be a dictionary mapping group names to lists of "
-            "cross-sections"
+            "groups must be a dictionary mapping group names to lists of cross-sections"
         )
 
     # Each listed cid may belong to one group only
@@ -773,3 +834,5 @@ if __name__ == "__main__":
         group_lambda=0.1,
         global_lambda=0.1,
     ).fit(X_train, y_train)
+
+    preds = model.predict(X_train)

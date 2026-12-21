@@ -1,7 +1,7 @@
 import numpy as np
 import pandas as pd
 
-from sklearn.base import BaseEstimator, RegressorMixin, clone 
+from sklearn.base import BaseEstimator, RegressorMixin, clone
 from sklearn.model_selection import GridSearchCV
 from sklearn.metrics import r2_score, make_scorer, check_scoring
 from sklearn.pipeline import Pipeline
@@ -184,10 +184,7 @@ class ModelAveragingRegressor(BaseEstimator, RegressorMixin):
         # Weighted average of predictions is the final prediction
         predictions = np.stack(predictions, axis=-1)
 
-        weights = np.array([
-            self.weights_[name]
-            for name in self.model_names_
-        ])
+        weights = np.array([self.weights_[name] for name in self.model_names_])
 
         adjusted_predictions = predictions @ weights
 
@@ -249,7 +246,8 @@ class ModelAveragingRegressor(BaseEstimator, RegressorMixin):
     def _set_feature_importances(self, X):
         """
         Set coef_ or feature_importances_ as the weighted average over the models
-        with non-zero weight.
+        with non-zero weight. Which of the two is set depends on all models,
+        including those with zero weight, so it does not change between refits.
 
         - All models have coef_: set coef_.
         - All models have feature_importances_: set feature_importances_.
@@ -264,41 +262,51 @@ class ModelAveragingRegressor(BaseEstimator, RegressorMixin):
         if isinstance(X, pd.DataFrame):
             features = X.columns.tolist()
         else:
-            features = [f"x{i}" for i in range(X.shape[1])]
+            features = [f"feature_{i}" for i in range(X.shape[1])]
 
-        active = [name for name in self.model_names_ if self.weights_[name] > 0]
-        models = [self.best_estimators_[name] for name in active]
+        names = self.model_names_
+        coefs = {
+            name: _get_model_attr(self.best_estimators_[name], "coef_", features)
+            for name in names
+        }
+        fis = {
+            name: _get_model_attr(
+                self.best_estimators_[name], "feature_importances_", features
+            )
+            for name in names
+        }
+
+        active = [name for name in names if self.weights_[name] > 0]
         weights = [self.weights_[name] for name in active]
 
-        if not models:
+        if not active:
             return
 
-        coefs = [
-            _get_model_attr(model, "coef_", features)
-            for model in models
-        ]
-        fis = [
-            _get_model_attr(model, "feature_importances_", features)
-            for model in models
-        ]
-
-        has_coef = np.array([coef is not None for coef in coefs])
-        has_fi = np.array([fi is not None for fi in fis])
-
-        if has_coef.all():
-            self.coef_ = np.average(coefs, axis=0, weights=weights)
-        elif has_fi.all():
-            self.feature_importances_ = np.average(fis, axis=0, weights=weights)
-        elif np.logical_or(has_coef, has_fi).all():
-            importances = [
-                np.abs(fi if coef is None else coef)
-                for coef, fi in zip(coefs, fis)
-            ]
-            self.feature_importances_ = np.average(
-                [importance / importance.sum() for importance in importances],
-                axis=0,
-                weights=weights,
+        if all(coefs[name] is not None for name in names):
+            self.coef_ = np.average(
+                [coefs[name] for name in active], axis=0, weights=weights
             )
+        elif all(fis[name] is not None for name in names):
+            self.feature_importances_ = np.average(
+                [fis[name] for name in active], axis=0, weights=weights
+            )
+        elif all(coefs[name] is not None or fis[name] is not None for name in names):
+            importances = [
+                np.abs(fis[name] if coefs[name] is None else coefs[name])
+                for name in active
+            ]
+            # A model with all-zero values, such as a heavily penalized lasso, uses
+            # no features, so it adds zero importance to every feature
+            normalized = [
+                np.divide(
+                    importance,
+                    importance.sum(),
+                    out=np.zeros_like(importance),
+                    where=importance.sum() > 0,
+                )
+                for importance in importances
+            ]
+            self.feature_importances_ = np.average(normalized, axis=0, weights=weights)
 
     def _check_init_params(
         self,
@@ -519,24 +527,24 @@ if __name__ == "__main__":
     y_train = train.iloc[:, -1]
 
     model = ModelAveragingRegressor(
-        estimators = [
-            ("ridge1", Ridge(alpha = 1), {}),
-            ("ridge10", Ridge(alpha = 10), {}),
-            ("ridge100", Ridge(alpha = 100), {}),
-            ("ridge1000", Ridge(alpha = 1000), {}),
-            ("lasso1", Lasso(alpha = 1), {}),
-            ("lasso.1", Lasso(alpha = 0.1), {}),
-            ("lasso.01", Lasso(alpha = 0.01), {}),
-            ("lasso.001", Lasso(alpha = 0.001), {}),
+        estimators=[
+            ("ridge1", Ridge(alpha=1), {}),
+            ("ridge10", Ridge(alpha=10), {}),
+            ("ridge100", Ridge(alpha=100), {}),
+            ("ridge1000", Ridge(alpha=1000), {}),
+            ("lasso1", Lasso(alpha=1), {}),
+            ("lasso.1", Lasso(alpha=0.1), {}),
+            ("lasso.01", Lasso(alpha=0.01), {}),
+            ("lasso.001", Lasso(alpha=0.001), {}),
             ("rf1", RandomForestRegressor(), {}),
         ],
-        scoring = make_scorer(r2_score, greater_is_better=True),
-        cv = ExpandingKFoldPanelSplit(n_splits = 5),
-        temperature = "mad",
-        min_weight = "lq"
+        scoring=make_scorer(r2_score, greater_is_better=True),
+        cv=ExpandingKFoldPanelSplit(n_splits=5),
+        temperature="mad",
+        min_weight="lq",
     ).fit(X_train, y_train)
 
     model.predict(X_train)
 
     print(model.weights_)
-    print(model.coef_)
+    print(model.feature_importances_)
