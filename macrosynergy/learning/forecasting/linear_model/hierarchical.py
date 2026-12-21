@@ -33,12 +33,10 @@ class HierarchicalRegression(BaseEstimator, RegressorMixin):
         Whether to constrain all coefficients to be positive. Default is False.
     fit_intercept : bool, default=True
         Whether to fit an intercept term. Default is True.
-    groups : Union[int, Dict, List], default=None
-        Groups of cross-sections. A dictionary maps group names to list-likes of
-        cross-sections. A list holds one list-like of cross-sections per group,
-        labelled by its position in the list. An integer is the number of groups to
-        form at fit time by hierarchical agglomerative clustering of the
-        correlations between the returns of the cross-sections. Default is None,
+    groups : Union[Dict, str], default=None
+        Mapping of group names to list-likes of cross-sections. If "cluster", the
+        groups are instead formed at fit time by hierarchical agglomerative clustering
+        of the correlations between the returns of the cross-sections. Default is None,
         meaning that local coefficients are shrunk directly towards the global
         coefficients.
     group_lambda : float, default=1
@@ -53,13 +51,15 @@ class HierarchicalRegression(BaseEstimator, RegressorMixin):
     shrink_to_global : bool, default=True
         Whether to fit global coefficients that the group coefficients, or the local
         coefficients when groups is None, are shrunk towards. Default is True.
+    n_clusters : int, default=2
+        Number of groups to form when groups is "cluster".
     min_overlap : int, default=36
         Minimum number of dates two cross-sections must share for the correlation of
-        their returns to be estimated when groups is an integer. Pairs that don't
-        meet the requirement are treated as uncorrelated. Default is 36.
+        their returns to be estimated when groups is "cluster". Pairs that don't meet
+        the requirement are treated as uncorrelated. Default is 36.
     cluster_on_relative_returns : bool, default=False
         Whether to cluster on returns relative to the cross-sectional mean of each
-        date, rather than raw returns, when groups is an integer. Default is False.
+        date, rather than raw returns, when groups is "cluster". Default is False.
     shrink_intercept : bool, default=False
         Whether to also shrink towards zero the intercepts of the coefficients whose
         slopes are shrunk towards zero. Has no effect when fit_intercept is False.
@@ -123,15 +123,13 @@ class HierarchicalRegression(BaseEstimator, RegressorMixin):
     By default, intercepts are not shrunk towards 0. This matches sklearn's Ridge
     behaviour. Setting shrink_intercept to True shrinks them towards 0 as well.
 
-    When groups is an integer, the training targets are pivoted to one time series
+    When groups="cluster", the training targets are pivoted to one time series
     per cross-section and the Pearson correlation :math:`\rho_{ij}` of each pair is
     computed over their common dates. Pairs sharing fewer than min_overlap dates, or
     with no variance, are treated as uncorrelated. The correlations are turned into
     distances :math:`d_{ij} = \sqrt{0.5 (1 - \rho_{ij})}` and the cross-sections
-    are merged by agglomerative hierarchical clustering with average linkage until
-    at most that number of groups remain. If the integer exceeds the number of
-    training cross-sections, a warning is raised and all cross-sections form one
-    group.
+    are merged by agglomerative hierarchical clustering with the chosen linkage
+    until at most n_clusters groups remain.
 
     When cluster_on_relative_returns is True, each target is first replaced by its
     deviation from the equally weighted mean of the cross-sections observed on the
@@ -148,6 +146,7 @@ class HierarchicalRegression(BaseEstimator, RegressorMixin):
         group_lambda=1,
         scale_group_lambda=False,
         shrink_to_global=True,
+        n_clusters=2,
         min_overlap=36,
         cluster_on_relative_returns=False,
         shrink_intercept=False,
@@ -161,6 +160,7 @@ class HierarchicalRegression(BaseEstimator, RegressorMixin):
         self.group_lambda = group_lambda
         self.scale_group_lambda = scale_group_lambda
         self.shrink_to_global = shrink_to_global
+        self.n_clusters = n_clusters
         self.min_overlap = min_overlap
         self.cluster_on_relative_returns = cluster_on_relative_returns
         self.shrink_intercept = shrink_intercept
@@ -366,8 +366,7 @@ class HierarchicalRegression(BaseEstimator, RegressorMixin):
 
     def _set_groups(self, X, y):
         """
-        Assign each training cross-section to a group, from `groups` or, when it is
-        an integer, by clustering.
+        Assign each training cross-section to a group, from `groups` or by clustering.
 
         Parameters
         ----------
@@ -382,22 +381,10 @@ class HierarchicalRegression(BaseEstimator, RegressorMixin):
         if not isinstance(self.scale_group_lambda, (bool, np.bool_)):
             raise TypeError("scale_group_lambda must be a boolean")
 
-        groups = self.groups
-        if isinstance(groups, numbers.Integral) and not isinstance(groups, bool):
+        if isinstance(self.groups, str):
             self.cid_to_group_ = self._cluster_groups(X, y)
-        elif isinstance(groups, dict):
-            self.cid_to_group_ = _validate_groups(groups, self.cids_)
-        elif isinstance(groups, (list, tuple)) and not any(
-            isinstance(group_cids, str) for group_cids in groups
-        ):
-            # A list of groups is labelled by position
-            self.cid_to_group_ = _validate_groups(dict(enumerate(groups)), self.cids_)
         else:
-            raise TypeError(
-                "`groups` must be an integer number of groups, a dictionary mapping "
-                "group names to lists of cross-sections or a list of lists of "
-                f"cross-sections, got {groups!r}."
-            )
+            self.cid_to_group_ = _validate_groups(self.groups, self.cids_)
 
         self.groups_ = sorted(set(self.cid_to_group_.values()))
         self.n_groups_ = len(self.groups_)
@@ -427,10 +414,10 @@ class HierarchicalRegression(BaseEstimator, RegressorMixin):
 
     def _cluster_groups(self, X, y):
         """
-        Form `groups` groups by hierarchical agglomerative clustering of the training
-        targets. Cross-sections are clustered on the pairwise correlations of their
-        targets, or of their targets relative to the cross-sectional mean of each
-        date when cluster_on_relative_returns is True.
+        Form groups by hierarchical agglomerative clustering of the training targets.
+        Cross-sections are clustered on the pairwise correlations of their targets,
+        or of their targets relative to the cross-sectional mean of each date when
+        cluster_on_relative_returns is True.
 
         Parameters
         ----------
@@ -444,29 +431,35 @@ class HierarchicalRegression(BaseEstimator, RegressorMixin):
         dict
             Mapping of each training cross-section to the integer label of its group.
         """
+        if self.groups != "cluster":
+            raise TypeError(
+                f"`groups` must be a dictionary mapping group names to lists of "
+                f"cross-sections or the string 'cluster', got '{self.groups}'."
+            )
+        if not isinstance(self.n_clusters, numbers.Integral):
+            raise TypeError("n_clusters must be an integer")
         if not isinstance(self.min_overlap, numbers.Integral):
             raise TypeError("min_overlap must be an integer")
         if not isinstance(self.cluster_on_relative_returns, (bool, np.bool_)):
             raise TypeError("cluster_on_relative_returns must be a boolean")
-        if self.groups < 1:
-            raise ValueError(
-                f"`groups` must be at least 1 when it is an integer, got {self.groups}."
-            )
+        if self.n_clusters < 1:
+            raise ValueError("n_clusters must be at least 1")
 
         if self.min_overlap < 2:
             raise ValueError(
                 f"`min_overlap` must be at least 2, got {self.min_overlap}."
             )
 
-        if self.groups > self.n_cids_:
+        if self.n_clusters > self.n_cids_:
             warnings.warn(
-                f"`groups` ({self.groups}) is larger than the number of training "
-                f"cross-sections ({self.n_cids_}). Falling back to a single cluster.",
+                f"`n_clusters` ({self.n_clusters}) is larger than the number of "
+                f"training cross-sections ({self.n_cids_}). Falling back to a "
+                f"single cluster.",
                 UserWarning,
             )
             n_clusters = 1
         else:
-            n_clusters = self.groups
+            n_clusters = self.n_clusters
 
         y_vals = np.asarray(y, dtype=float).reshape(len(y))
         rets = pd.Series(y_vals, index=X.index)
@@ -821,7 +814,8 @@ if __name__ == "__main__":
     y_train = pd.concat(y_parts)
 
     model = HierarchicalRegression(
-        groups=2,
+        groups="cluster",
+        n_clusters=2,
         local_lambda=1,
         group_lambda=0.1,
         global_lambda=0.1,
