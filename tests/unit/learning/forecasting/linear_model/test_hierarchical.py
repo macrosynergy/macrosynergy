@@ -513,6 +513,17 @@ class TestHierarchicalRegression:
                 preds[mask], coefs[0] + X.values[mask] @ coefs[1:]
             )
 
+    def test_list_of_groups_matches_dict_labelled_by_position(self, panel):
+        X, y = panel
+
+        listed = HierarchicalRegression(groups=list(GROUPS.values())).fit(X, y)
+        mapped = HierarchicalRegression(groups=GROUPS).fit(X, y)
+
+        assert listed.groups_ == [0, 1]
+        assert listed.cid_to_group_ == {"AUD": 0, "CAD": 0, "GBP": 1, "USD": 1}
+        for cid in CIDS:
+            np.testing.assert_allclose(listed.cid_coefs_[cid], mapped.cid_coefs_[cid])
+
     def test_n_clusters_above_number_of_cids_falls_back(self, panel):
         X, y = panel
 
@@ -549,6 +560,7 @@ class TestHierarchicalRegression:
             ({"groups": "cluster", "min_overlap": 36.0}, TypeError),
             ({"groups": "cluster", "n_clusters": 0}, ValueError),
             ({"groups": "cluster", "min_overlap": 1}, ValueError),
+            ({"groups": [["AUD", "CAD"], ["CAD", "GBP", "USD"]]}, ValueError),
             ({"groups": GROUPS, "scale_group_lambda": 1}, TypeError),
         ],
     )

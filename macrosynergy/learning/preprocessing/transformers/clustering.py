@@ -1,6 +1,7 @@
 import warnings
 from typing import Dict, List, Optional, Tuple
 
+import numpy as np
 import pandas as pd
 from scipy.cluster import hierarchy
 from scipy.spatial.distance import squareform
@@ -349,9 +350,6 @@ def _validate_groups(groups: Dict[str, List[str]], cids: List[str]) -> Dict[str,
 
 
 if __name__ == "__main__":
-    import numpy as np
-    import pandas as pd
-
     from macrosynergy.management import categories_df, make_qdf
 
     cids = ["AUD", "CAD", "GBP", "USD"]

@@ -33,10 +33,12 @@ class HierarchicalRegression(BaseEstimator, RegressorMixin):
         Whether to constrain all coefficients to be positive. Default is False.
     fit_intercept : bool, default=True
         Whether to fit an intercept term. Default is True.
-    groups : Union[Dict, str], default=None
-        Mapping of group names to list-likes of cross-sections. If "cluster", the
-        groups are instead formed at fit time by hierarchical agglomerative clustering
-        of the correlations between the returns of the cross-sections. Default is None,
+    groups : Union[Dict, List, str], default=None
+        Groups of cross-sections. A dictionary maps group names to list-likes of
+        cross-sections. A list holds one list-like of cross-sections per group,
+        labelled by its position in the list. If "cluster", the groups are instead
+        formed at fit time by hierarchical agglomerative clustering of the
+        correlations between the returns of the cross-sections. Default is None,
         meaning that local coefficients are shrunk directly towards the global
         coefficients.
     group_lambda : float, default=1
@@ -381,10 +383,22 @@ class HierarchicalRegression(BaseEstimator, RegressorMixin):
         if not isinstance(self.scale_group_lambda, (bool, np.bool_)):
             raise TypeError("scale_group_lambda must be a boolean")
 
-        if isinstance(self.groups, str):
+        groups = self.groups
+        if isinstance(groups, str):
             self.cid_to_group_ = self._cluster_groups(X, y)
+        elif isinstance(groups, dict):
+            self.cid_to_group_ = _validate_groups(groups, self.cids_)
+        elif isinstance(groups, (list, tuple)) and not any(
+            isinstance(group_cids, str) for group_cids in groups
+        ):
+            # A list of groups is labelled by position
+            self.cid_to_group_ = _validate_groups(dict(enumerate(groups)), self.cids_)
         else:
-            self.cid_to_group_ = _validate_groups(self.groups, self.cids_)
+            raise TypeError(
+                "`groups` must be a dictionary mapping group names to lists of "
+                "cross-sections, a list of lists of cross-sections or the string "
+                f"'cluster', got {groups!r}."
+            )
 
         self.groups_ = sorted(set(self.cid_to_group_.values()))
         self.n_groups_ = len(self.groups_)
