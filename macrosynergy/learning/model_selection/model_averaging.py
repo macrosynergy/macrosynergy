@@ -38,6 +38,60 @@ def _get_model_attr(model, attr, features):
 
     return aligned
 
+class _PrefittedModelAverage(
+    BaseEstimator,
+):
+    """
+    Prefitted model average for ensemble predictions. Combines predictions from multiple
+    pre-fitted estimators using specified weights.
+
+    Parameters
+    ----------
+    estimators : nested dictionary
+        Nested dictionary of pre-fitted estimators. The outer keys are the model names,
+        and the inner dictionary for each model contains the pre-fitted estimator, 
+        hyperparameters selected for it, the cross validation score, and any additional
+        data. 
+    weights : dict
+        Dictionary of weights corresponding to each estimator, with model names as keys.
+    ensemble_type : str, default="regression"
+        Type of ensemble, currently only "regression" is supported.
+    """
+    def __init__(self, estimators, weights, ensemble_type="regression"):
+        self.estimators: dict = estimators
+        self.weights = weights
+        self.ensemble_type = ensemble_type
+
+    def fit(self, X, y):
+        # No fitting is required for pre-fitted models
+        # But infer whether this is a multi output model or not
+        if isinstance(y, pd.DataFrame):
+            self.multi_output_ = y.shape[1] > 1
+            self.targets_ = y.columns.tolist()
+        else:
+            # MS standard is that multi output problems must have a dataframe target
+            self.multi_output_ = False
+            self.targets_ = None
+
+        return self
+
+    def predict(self, X):
+        predictions = [
+            self.estimators[name]["estimator"].predict(X) * self.weights[name]
+            for name in self.estimators.keys()
+        ]
+        predictions = np.stack(predictions, axis=-1)
+        predictions = np.sum(predictions, axis=-1)
+
+        if self.multi_output_:
+            return pd.DataFrame(
+                data = predictions,
+                index = X.index,
+                columns = self.targets_
+            )
+        else:
+            return predictions
+
 
 class ModelAveragingRegressor(BaseEstimator, RegressorMixin):
     """

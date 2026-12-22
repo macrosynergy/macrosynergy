@@ -40,7 +40,12 @@ from .model_evaluation import (
     create_panel_metric,
     regression_mcc,
 )
-from .sequential import SignalOptimizer, BetaEstimator, ReturnForecaster
+from .sequential import (
+    SignalOptimizer,
+    DynamicSignalOptimizer,
+    BetaEstimator,
+    ReturnForecaster,
+)
 
 from .forecasting import (
     LADRegressor,
@@ -92,6 +97,9 @@ def __getattr__(name):
         "LongShortModule",
         "ConstrainedLongOnlyModule",
         "SwiGLU",
+        "NegOmegaRatio",
+        "NegSmoothOmegaRatio",
+        "NegSmoothSharpeRatio",
     }
     if name in _torch_names:
         from .forecasting import __getattr__ as _fget
@@ -145,6 +153,7 @@ __all__ = [
     "regression_mcc",
     # Sequential forecasting
     "SignalOptimizer",
+    "DynamicSignalOptimizer",
     "ReturnForecaster",
     # forecasting
     "NaiveRegressor",
@@ -189,6 +198,9 @@ __all__ = [
     "PortfolioVariance",
     "NegMeanVarianceUtility",
     "NegSharpeRatio",
+    "NegOmegaRatio",
+    "NegSmoothOmegaRatio",
+    "NegSmoothSharpeRatio",
     "LongShortModule",
     "ConstrainedLongOnlyModule",
     "SwiGLU",
