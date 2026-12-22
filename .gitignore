@@ -198,3 +198,6 @@ launch.json
 
 # Performance benchmark results
 perf-results.*
+
+# Test fixtures are data the tests depend on, not scratch output.
+!tests/unit/securities/fixtures/*.csv

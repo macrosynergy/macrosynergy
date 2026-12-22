@@ -681,6 +681,11 @@ class TestDictAdapterHeatmaps(unittest.TestCase):
     HEATMAPS = ("bidoffer_heatmap", "rollcost_heatmap")
 
     def setUp(self):
+        # The heatmap still opens a real figure (plt.subplots), so use the non-GUI
+        # backend: an interactive one (TkAgg) can fail to start in a headless run.
+        backend = matplotlib.pyplot.get_backend()
+        matplotlib.use("Agg")
+        self.addCleanup(matplotlib.use, backend)
         self.cost_dict = {
             "USD_FX": _cost_entry(
                 bid_offer=(0.2, 0.4), rollcost=(0.05, 0.15), size=(35, 90)

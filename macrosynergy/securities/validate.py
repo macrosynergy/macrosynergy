@@ -10,6 +10,15 @@ import pandas as pd
 logger = logging.getLogger(__name__)
 
 
+class PortfolioInputError(ValueError):
+    """
+    An input cannot be analysed as given; the message says how to fix it.
+
+    Subclasses ``ValueError``, so code catching the errors raised before this class
+    existed keeps working.
+    """
+
+
 def _validate_frequency(freq: str, param_name: str) -> None:
     """
     Raise ValueError if *freq* is not a supported rebalancing/output frequency.
