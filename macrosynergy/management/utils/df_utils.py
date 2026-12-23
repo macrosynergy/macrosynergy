@@ -971,7 +971,7 @@ def _categories_df_explanatory_df(
         lag of explanatory category(s). Applied uniformly to each category.
     """
 
-    dfw_explanatory = pd.DataFrame()
+    explanatory_columns = {}
     for xcat in explanatory_xcats:
         if not sum_condition:
             explanatory_col = dfw[xcat].agg(agg_method).astype(dtype=np.float32)
@@ -985,8 +985,9 @@ def _categories_df_explanatory_df(
                 observed=True,
             ).shift(lag)
 
-        dfw_explanatory[xcat] = explanatory_col
+        explanatory_columns[xcat] = explanatory_col
 
+    dfw_explanatory = pd.DataFrame(explanatory_columns)
     dfw_explanatory.index.names = ["cid", "real_date"]
     return dfw_explanatory
 

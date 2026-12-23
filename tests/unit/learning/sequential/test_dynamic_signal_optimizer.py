@@ -1158,6 +1158,43 @@ def test_result_tables_have_one_column_per_feature_with_unused_features_filled()
     assert not optimizer.get_feature_correlations().columns.empty
 
 
+@pytest.mark.filterwarnings(
+    "error:DataFrame is highly fragmented:pandas.errors.PerformanceWarning"
+)
+@pytest.mark.parametrize(
+    "n_features, n_targets, n_unused", [(2, 1, 120), (120, 1, 0), (2, 120, 0)]
+)
+def test_wide_regimes_do_not_fragment_dataframes(n_features, n_targets, n_unused):
+    active = [f"F{i}" for i in range(n_features)]
+    unused = [f"U{i}" for i in range(n_unused)]
+    features = active + unused
+    targets = [f"Y{i}" for i in range(n_targets)]
+    dates = pd.date_range("2018-01-01", periods=9, freq="BMS", name="real_date")
+    wide = pd.DataFrame(
+        np.random.RandomState(17).normal(size=(len(dates), len(features) + n_targets)),
+        index=dates,
+        columns=features + targets,
+    )
+    df = wide.reset_index().melt(id_vars="real_date", var_name="xcat")
+    df["cid"] = "A"
+    regimes = make_single_regime(targets)
+    regimes[0]["features"] = active
+    optimizer = calculate(
+        DynamicSignalOptimizer(df, features=features, regimes=regimes), test_size=3
+    )
+
+    assert optimizer.get_optimized_signals("signal").xcat.nunique() == n_targets
+    selected = optimizer.get_selected_features("signal")
+    importances = optimizer.get_feature_importances("signal")
+    assert not selected.empty and not importances.empty
+    columns = ["real_date", "name", *features]
+    assert list(selected.columns) == list(importances.columns) == columns
+    assert (selected[active] == 1).all(axis=None)
+    assert importances[active].notna().all(axis=None)
+    assert (selected[unused] == 0).all(axis=None)
+    assert importances[unused].isna().all(axis=None)
+
+
 def test_empty_feature_list_skips_a_regime_without_a_learner():
     df = make_late_feature_panel()
     regimes = make_late_feature_regimes(early_features=())

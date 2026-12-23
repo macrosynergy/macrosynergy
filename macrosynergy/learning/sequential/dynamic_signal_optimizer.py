@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from datetime import date, timedelta
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple, Union
 
+import numpy as np
 import pandas as pd
 from joblib import Parallel, cpu_count, delayed, parallel_config
 from pydantic import (
@@ -947,10 +948,10 @@ def _fit_vintage(
     return result
 
 
-# Feature-indexed tables, with the value and dtype of a feature a regime does not use.
+# Typed fill values preserve the diagnostic column dtypes for unused features.
 _FEATURE_TABLE_FILLS = {
-    "feature_importances": (float("nan"), "float32"),
-    "selected_ftrs": (0, "int64"),
+    "feature_importances": np.float32(np.nan),
+    "selected_ftrs": np.int64(0),
 }
 
 
@@ -958,11 +959,9 @@ def _on_all_features(
     frame: pd.DataFrame, features: List[str], table: str
 ) -> pd.DataFrame:
     """Give a child's feature table one column per feature, in the combined order."""
-    value, dtype = _FEATURE_TABLE_FILLS[table]
-    for feature in features:
-        if feature not in frame.columns:
-            frame[feature] = pd.Series(value, index=frame.index, dtype=dtype)
-    return frame[["real_date", "name", *features]]
+    return frame.reindex(
+        columns=["real_date", "name", *features], fill_value=_FEATURE_TABLE_FILLS[table]
+    )
 
 
 def _empty_result_tables(features: List[str]) -> Dict[str, pd.DataFrame]:
